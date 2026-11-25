@@ -1,0 +1,234 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Insight Engine</title>
+<script src="/static/chart.umd.js"></script>
+<style>
+  :root {
+    --bg: #f6f5f1; --card: #ffffff; --ink: #1b1b19; --muted: #6b6a64; --line: #e4e2da;
+    --accent: #2a5bd7; --accent-soft: #e8eefc; --up: #1a8a5a; --down: #d0463b; --warn: #b7791f;
+    --radius: 12px;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: Inter, system-ui, -apple-system, "Segoe UI", sans-serif; background: var(--bg); color: var(--ink); }
+  header { display: flex; align-items: center; gap: 12px; padding: 14px 24px; background: var(--card); border-bottom: 1px solid var(--line); position: sticky; top: 0; z-index: 2; }
+  .logo { width: 32px; height: 32px; border-radius: 8px; background: var(--ink); color: #fff; display: grid; place-items: center; font-weight: 600; }
+  header h1 { font-size: 17px; margin: 0; font-weight: 600; }
+  header .sub { color: var(--muted); font-size: 13px; }
+  header .spacer { flex: 1; }
+  select, button, input { font: inherit; }
+  select, .btn { border: 1px solid var(--line); background: var(--card); border-radius: 8px; padding: 7px 12px; font-size: 14px; color: var(--ink); cursor: pointer; }
+  .btn:hover { border-color: #c9c6bb; }
+  main { max-width: 980px; margin: 0 auto; padding: 24px 24px 160px; }
+  .thread { display: flex; flex-direction: column; gap: 18px; }
+  .q { align-self: flex-end; background: var(--ink); color: #fff; padding: 10px 16px; border-radius: 16px 16px 4px 16px; max-width: 75%; font-size: 15px; }
+  .a { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 18px 20px; }
+  .answer { font-size: 16px; line-height: 1.6; margin: 0 0 14px; }
+  .understood { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 14px; }
+  .chip { font-size: 12px; padding: 3px 9px; border-radius: 999px; background: #f0efe9; color: var(--muted); }
+  .chip b { color: var(--ink); font-weight: 600; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr)); gap: 12px; }
+  .ins { border: 1px solid var(--line); border-radius: 10px; padding: 14px; display: flex; flex-direction: column; gap: 10px; }
+  .ins .top { display: flex; align-items: center; gap: 8px; }
+  .badge { font-size: 11px; font-weight: 600; letter-spacing: .02em; text-transform: uppercase; padding: 3px 8px; border-radius: 6px; background: var(--accent-soft); color: var(--accent); }
+  .badge.anomaly { background: #fdecea; color: var(--down); }
+  .badge.forecast { background: #eef7f1; color: var(--up); }
+  .badge.target { background: #fdf3e3; color: var(--warn); }
+  .score { margin-left: auto; font-size: 11px; color: var(--muted); }
+  .ins p { margin: 0; font-size: 14px; line-height: 1.55; }
+  .chart { position: relative; height: 210px; }
+  .note { font-size: 13px; color: var(--warn); margin: 0 0 10px; }
+  .sugg { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+  .sugg button { border: 1px solid var(--line); background: var(--card); border-radius: 999px; padding: 6px 12px; font-size: 13px; cursor: pointer; color: var(--ink); }
+  .sugg button:hover { border-color: var(--accent); color: var(--accent); }
+  .composer { position: fixed; left: 0; right: 0; bottom: 0; background: linear-gradient(transparent, var(--bg) 30%); padding: 24px; }
+  .composer form { max-width: 932px; margin: 0 auto; display: flex; gap: 8px; background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 8px; box-shadow: 0 4px 18px rgba(0,0,0,.05); }
+  .composer input { flex: 1; border: 0; outline: 0; padding: 10px 12px; font-size: 15px; background: transparent; }
+  .composer button { background: var(--ink); color: #fff; border: 0; border-radius: 10px; padding: 0 18px; font-size: 14px; cursor: pointer; }
+  .composer button:disabled { opacity: .5; }
+  .hint { max-width: 932px; margin: 6px auto 0; font-size: 12px; color: var(--muted); text-align: center; }
+  details { margin-top: 10px; font-size: 12px; color: var(--muted); }
+  pre { white-space: pre-wrap; background: #f7f6f2; padding: 10px; border-radius: 8px; font-size: 12px; }
+  .loading { color: var(--muted); font-size: 14px; }
+  .err { color: var(--down); }
+</style>
+</head>
+<body>
+<header>
+  <div class="logo">i</div>
+  <div>
+    <h1>Insight Engine</h1>
+    <div class="sub">Ask questions about your data. Answers come from statistics, not an LLM.</div>
+  </div>
+  <div class="spacer"></div>
+  <select id="dataset" aria-label="Dataset"></select>
+  <label class="btn" for="file">Upload CSV</label>
+  <input id="file" type="file" accept=".csv" hidden>
+</header>
+
+<main>
+  <div class="thread" id="thread"></div>
+</main>
+
+<div class="composer">
+  <form id="form">
+    <input id="q" autocomplete="off" placeholder="e.g. Why did sales drop in East last quarter?" aria-label="Question">
+    <button id="send" type="submit">Ask</button>
+  </form>
+  <div class="hint">Works best with a metric, a segment and a time period. MCP endpoint: <code id="mcpurl"></code></div>
+</div>
+
+<script>
+const $ = (s) => document.querySelector(s);
+const thread = $("#thread");
+const KEY = new URLSearchParams(location.search).get("key");
+const headers = { "Content-Type": "application/json", ...(KEY ? { "x-api-key": KEY } : {}) };
+$("#mcpurl").textContent = location.origin + "/mcp";
+
+const COLORS = { main: "#2a5bd7", soft: "#b9c9f2", up: "#1a8a5a", down: "#d0463b", grey: "#a7a59d" };
+const TYPE_LABEL = { change: "What happened", drivers: "Why", anomaly: "Unusual", trend: "Trend",
+  top_bottom: "Ranking", forecast: "Forecast", compare: "Compare", target: "Vs target" };
+
+function fmtNum(v, format) {
+  if (v === null || v === undefined) return "";
+  if (format === "percent") return (Math.abs(v) <= 1.5 ? v * 100 : v).toFixed(1) + "%";
+  const a = Math.abs(v), sign = v < 0 ? "-" : "";
+  let s;
+  if (a >= 1e7) s = (a / 1e7).toFixed(2) + "Cr";
+  else if (a >= 1e5) s = (a / 1e5).toFixed(1) + "L";
+  else if (a >= 1e3) s = (a / 1e3).toFixed(1) + "K";
+  else s = a.toFixed(a >= 10 ? 0 : 1);
+  return sign + (format === "currency" ? "₹" : "") + s;
+}
+
+function drawChart(canvas, spec) {
+  const fmt = (v) => fmtNum(v, spec.format);
+  const hl = new Set(spec.highlight || []);
+  const type = spec.type === "hbar" || spec.type === "groupbar" ? "bar" : spec.type;
+  const datasets = spec.series.map((s, si) => {
+    const base = { label: s.name, data: s.values, borderWidth: 2, spanGaps: false };
+    if (spec.type === "line") {
+      return { ...base, borderColor: si === 0 ? COLORS.main : (s.dashed ? COLORS.grey : COLORS.up),
+        borderDash: s.dashed ? [6, 5] : [], tension: 0.25, fill: false,
+        pointRadius: s.values.map((_, i) => hl.has(i) && si === 0 ? 6 : (s.values.length > 40 ? 0 : 2)),
+        pointBackgroundColor: s.values.map((_, i) => hl.has(i) && si === 0 ? COLORS.down : COLORS.main) };
+    }
+    let bg;
+    if (spec.diverging) bg = s.values.map((v) => v < 0 ? COLORS.down : COLORS.up);
+    else if (spec.type === "groupbar") bg = si === 0 ? COLORS.soft : COLORS.main;
+    else bg = s.values.map((_, i) => hl.size === 0 || hl.has(i) ? COLORS.main : COLORS.soft);
+    return { ...base, backgroundColor: bg, borderWidth: 0, borderRadius: 4, maxBarThickness: 26 };
+  });
+  return new Chart(canvas, {
+    type,
+    data: { labels: spec.labels, datasets },
+    options: {
+      responsive: true, maintainAspectRatio: false, indexAxis: spec.type === "hbar" ? "y" : "x",
+      plugins: {
+        legend: { display: spec.series.length > 1, position: "bottom", labels: { boxWidth: 10, font: { size: 11 } } },
+        title: { display: !!spec.title, text: spec.title, align: "start", font: { size: 12, weight: "500" }, color: "#6b6a64" },
+        tooltip: { callbacks: { label: (c) => `${c.dataset.label}: ${fmt(c.raw)}` } },
+      },
+      scales: {
+        x: { grid: { display: spec.type === "hbar" }, ticks: { font: { size: 10 }, maxRotation: 0, autoSkipPadding: 12,
+             callback: function (v) { return spec.type === "hbar" ? fmt(v) : this.getLabelForValue(v); } } },
+        y: { grid: { color: "#eeede7", display: spec.type !== "hbar" }, ticks: { font: { size: 10 },
+             callback: function (v) { return spec.type === "hbar" ? this.getLabelForValue(v) : fmt(v); } } },
+      },
+    },
+  });
+}
+
+function el(tag, cls, html) { const e = document.createElement(tag); if (cls) e.className = cls; if (html !== undefined) e.innerHTML = html; return e; }
+function esc(s) { return String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c])); }
+
+function renderAnswer(box, r) {
+  box.innerHTML = "";
+  if (r.error) { box.append(el("p", "err", esc(r.error))); }
+  if (r.note) box.append(el("p", "note", esc(r.note)));
+  if (r.answer) box.append(el("p", "answer", esc(r.answer)));
+  const u = r.understood;
+  if (u) {
+    const chips = el("div", "understood");
+    const add = (k, v) => v && chips.append(el("span", "chip", `${k} <b>${esc(v)}</b>`));
+    add("intent", u.intent); add("metric", u.metric); add("by", u.group_by);
+    Object.entries(u.filters || {}).forEach(([d, v]) => add(d, v.join(", ")));
+    if (u.period) add("period", `${u.period.label} vs ${u.period.compare_to.label}`);
+    box.append(chips);
+  }
+  const grid = el("div", "grid");
+  (r.insights || []).forEach((ins) => {
+    const card = el("div", "ins");
+    const top = el("div", "top");
+    top.append(el("span", "badge " + ins.type, TYPE_LABEL[ins.type] || ins.type));
+    top.append(el("span", "score", "score " + ins.score.toFixed(2)));
+    card.append(top, el("p", "", esc(ins.headline)));
+    if (ins.chart) { const wrap = el("div", "chart"); const c = document.createElement("canvas"); wrap.append(c); card.append(wrap); drawChart(c, ins.chart); }
+    grid.append(card);
+  });
+  box.append(grid);
+  if (r.suggestions) box.append(suggestionRow(r.suggestions));
+  const d = el("details"); d.append(el("summary", "", "Raw JSON (what MCP clients receive)"), el("pre", "", esc(JSON.stringify(r, null, 2))));
+  box.append(d);
+}
+
+function suggestionRow(list) {
+  const row = el("div", "sugg");
+  list.forEach((s) => { const b = el("button", "", esc(s)); b.type = "button"; b.onclick = () => ask(s); row.append(b); });
+  return row;
+}
+
+async function ask(question) {
+  thread.append(el("div", "q", esc(question)));
+  const box = el("div", "a", '<span class="loading">Running the checks…</span>');
+  thread.append(box);
+  box.scrollIntoView({ behavior: "smooth", block: "start" });
+  $("#send").disabled = true;
+  try {
+    const res = await fetch("/api/ask", { method: "POST", headers, body: JSON.stringify({ question, dataset: $("#dataset").value || null }) });
+    const r = await res.json();
+    if (!res.ok) throw new Error(r.detail || r.error || res.statusText);
+    renderAnswer(box, r);
+  } catch (e) { box.innerHTML = `<p class="err">${esc(e.message)}</p>`; }
+  $("#send").disabled = false;
+}
+
+async function loadDatasets(select) {
+  const ds = await (await fetch("/api/datasets", { headers })).json();
+  $("#dataset").innerHTML = ds.map((d) => `<option value="${esc(d.name)}">${esc(d.name)}${d.date_range ? " · " + d.date_range.join(" → ") : ""}</option>`).join("");
+  if (select) $("#dataset").value = select;
+}
+
+async function welcome() {
+  const box = el("div", "a", '<span class="loading">Looking for the most important insights…</span>');
+  thread.append(box);
+  const ds = $("#dataset").value;
+  const [r, sugg] = await Promise.all([
+    fetch("/api/insights" + (ds ? `?dataset=${encodeURIComponent(ds)}` : ""), { headers }).then((x) => x.json()),
+    fetch("/api/suggestions" + (ds ? `?dataset=${encodeURIComponent(ds)}` : ""), { headers }).then((x) => x.json()),
+  ]);
+  r.answer = "Here's what stands out right now. " + (r.answer || "");
+  renderAnswer(box, r);
+  box.append(suggestionRow(sugg));
+}
+
+$("#form").onsubmit = (e) => { e.preventDefault(); const q = $("#q").value.trim(); if (!q) { $("#q").focus(); return; } $("#q").value = ""; ask(q); };
+$("#dataset").onchange = () => { thread.innerHTML = ""; welcome(); };
+$("#file").onchange = async (e) => {
+  const f = e.target.files[0]; if (!f) return;
+  const fd = new FormData(); fd.append("file", f);
+  const res = await fetch("/api/upload", { method: "POST", body: fd, headers: KEY ? { "x-api-key": KEY } : {} });
+  const r = await res.json();
+  if (!res.ok) { alert(r.detail || "Upload failed"); return; }
+  await loadDatasets(r.dataset);
+  thread.innerHTML = "";
+  welcome();
+  e.target.value = "";
+};
+
+loadDatasets().then(welcome).catch((e) => thread.append(el("p", "err", esc(e.message))));
+</script>
+</body>
+</html>

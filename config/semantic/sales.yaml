@@ -1,0 +1,53 @@
+# Semantic layer: tells the engine what the words in a question mean.
+# This replaces what an LLM would "understand".
+
+dataset: sales
+table: sales                 # DuckDB table (from sources.yaml)
+date_column: order_date
+currency: "₹"
+number_style: indian         # indian (L / Cr) or western (K / M / B)
+default_metric: revenue
+
+metrics:
+  revenue:
+    column: revenue
+    agg: sum
+    format: currency
+    synonyms: [revenue, sales, income, turnover, earnings, money, business]
+  units:
+    column: units
+    agg: sum
+    format: number
+    synonyms: [units, volume, quantity, qty, units sold, pieces]
+  orders:
+    column: revenue
+    agg: count
+    format: number
+    synonyms: [orders, order count, transactions, deals, number of orders]
+  avg_discount:
+    column: discount_pct
+    agg: mean
+    format: percent
+    synonyms: [discount, average discount, discounting, markdown]
+
+dimensions:
+  region:
+    column: region
+    synonyms: [region, area, zone, territory, regions, zones]
+  product:
+    column: product
+    synonyms: [product, item, sku, products, category]
+  channel:
+    column: channel
+    synonyms: [channel, sales channel, channels, route]
+  customer:
+    column: customer
+    synonyms: [customer, client, account, customers, clients, buyer]
+
+# Optional: compare a metric against a target table from another source.
+targets:
+  table: targets
+  metric: revenue
+  target_column: revenue_target
+  month_column: month          # 'YYYY-MM'
+  join_dimension: region

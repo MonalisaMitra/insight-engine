@@ -1,0 +1,15 @@
+fastapi>=0.115
+uvicorn[standard]>=0.30
+python-multipart>=0.0.9
+duckdb>=1.1
+pandas>=2.2
+numpy>=2.0
+scipy>=1.13
+statsmodels>=0.14
+rapidfuzz>=3.9
+PyYAML>=6.0
+mcp>=2.3,<3
+httpx>=0.27
+# optional, for `type: sql` sources:
+# sqlalchemy>=2.0
+# psycopg[binary]>=3.1

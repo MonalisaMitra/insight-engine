@@ -1,0 +1,36 @@
+# Data sources. Each source is loaded into its own DuckDB table.
+# Supported types: csv, sql, rest, mcp
+#
+#   csv  -> path: local file
+#   sql  -> url: SQLAlchemy URL (postgresql://..., mysql+pymysql://...), query: SELECT ...
+#   rest -> url: endpoint returning a JSON list of records (or {records_key: [...]})
+#   mcp  -> url: another MCP server (streamable HTTP), tool: tool name, args: {...}
+#           the tool must return JSON rows (a list of objects)
+#
+# Environment variables can be used with ${VAR_NAME}.
+
+sources:
+  - name: sales
+    type: csv
+    path: data/sales.csv
+
+  - name: targets
+    type: csv
+    path: data/targets.csv
+
+  # - name: crm_opportunities
+  #   type: sql
+  #   url: ${CRM_DB_URL}
+  #   query: SELECT close_date, stage, region, amount FROM opportunities
+  #
+  # - name: web_orders
+  #   type: rest
+  #   url: https://api.example.com/orders
+  #   headers: { Authorization: "Bearer ${ORDERS_API_TOKEN}" }
+  #   records_key: data
+  #
+  # - name: inventory
+  #   type: mcp
+  #   url: https://inventory-mcp.example.com/mcp
+  #   tool: export_inventory
+  #   args: { warehouse: all }

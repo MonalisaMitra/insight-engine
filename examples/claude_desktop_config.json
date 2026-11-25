@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "insight-engine": {
+      "command": "/full/path/to/insight-engine/.venv/bin/python",
+      "args": ["/full/path/to/insight-engine/run_mcp.py"]
+    }
+  }
+}
