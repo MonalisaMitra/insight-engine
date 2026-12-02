@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Insight Engine</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 16 16%22%3E%3Cpath d=%22M8 1l7 7-7 7-7-7z%22 fill=%22%23257de0%22/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/vendor/chart.umd.min.js"></script>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand"><span class="logo">◆</span> Insight Engine</div>
+  <div class="model-badge" id="modelBadge" title="The language model runs locally: TF-IDF features + logistic regression trained from scratch. No external LLM.">Own NLU model · loading…</div>
+</header>
+
+<div class="layout">
+  <aside class="sidebar">
+    <button class="btn primary full" id="openConnect">＋ Connect data</button>
+    <div class="side-label">Data sources</div>
+    <div id="sources" class="sources"></div>
+    <div class="side-label">Ask about</div>
+    <div class="scope" id="scope">
+      <label><input type="radio" name="scope" value="" checked> Auto-detect table</label>
+    </div>
+  </aside>
+
+  <main class="main">
+    <div id="thread" class="thread">
+      <section class="welcome" id="welcome">
+        <h1>Ask your data anything.</h1>
+        <p>Connect a database, a file, a URL or Tableau Cloud, then ask in plain English. You get the numbers, charts and the story behind them, all computed locally by Insight Engine's own model.</p>
+        <div class="chips" id="welcomeChips"></div>
+      </section>
+    </div>
+
+    <form class="composer" id="composer">
+      <div class="scope-pill" id="scopePill" title="Table the question will run on">Auto</div>
+      <input id="q" autocomplete="off" placeholder="e.g. top 5 customers by profit in 2024" />
+      <button class="btn primary" type="submit">Ask</button>
+    </form>
+  </main>
+</div>
+
+<!-- connect modal -->
+<div class="modal-bg hidden" id="modal">
+  <div class="modal">
+    <div class="modal-head">
+      <h2>Connect data</h2>
+      <button class="icon" id="closeModal" aria-label="Close">✕</button>
+    </div>
+    <div class="tabs" id="tabs">
+      <button data-tab="sql" class="active">Database</button>
+      <button data-tab="file">File upload</button>
+      <button data-tab="url">Web / API</button>
+      <button data-tab="tableau">Tableau Cloud</button>
+    </div>
+
+    <form class="tab-body" data-body="sql">
+      <label>Connection URL
+        <input name="url" required placeholder="postgresql+psycopg2://user:pass@host:5432/db">
+      </label>
+      <div class="hint">Works with any SQLAlchemy URL: PostgreSQL, MySQL, SQL Server, SQLite, Snowflake, BigQuery, Redshift, Oracle. Install the matching driver first (see README).</div>
+      <div class="row">
+        <label>Schema (optional)<input name="db_schema" placeholder="public"></label>
+        <label>Only these tables (optional)<input name="tables" placeholder="orders, customers"></label>
+      </div>
+      <label>Or a custom SQL query (optional)<textarea name="query" rows="3" placeholder="SELECT * FROM sales WHERE year >= 2023"></textarea></label>
+      <label>Display name (optional)<input name="name" placeholder="Sales warehouse"></label>
+      <button class="btn primary">Connect</button>
+    </form>
+
+    <form class="tab-body hidden" data-body="file">
+      <label class="drop" id="drop">
+        <input type="file" name="files" multiple accept=".csv,.tsv,.txt,.xlsx,.xls,.xlsm,.json,.parquet">
+        <span>Drop files here or click to browse<br><small>CSV · Excel (all sheets) · JSON · Parquet</small></span>
+      </label>
+      <button class="btn primary">Upload &amp; connect</button>
+    </form>
+
+    <form class="tab-body hidden" data-body="url">
+      <label>URL<input name="url" required placeholder="https://docs.google.com/spreadsheets/d/…/export?format=csv"></label>
+      <div class="hint">A CSV link (e.g. a published Google Sheet) or a JSON REST endpoint.</div>
+      <label>Display name (optional)<input name="name"></label>
+      <label>Auth header (optional)<input name="auth" placeholder="Bearer eyJ…"></label>
+      <button class="btn primary">Connect</button>
+    </form>
+
+    <form class="tab-body hidden" data-body="tableau">
+      <label>Server URL<input name="server_url" required placeholder="https://prod-apnortheast-a.online.tableau.com"></label>
+      <div class="row">
+        <label>Site (content URL)<input name="site" placeholder="mycompany"></label>
+        <label>Max views<input name="max_views" type="number" value="25" min="1" max="200"></label>
+      </div>
+      <div class="row">
+        <label>PAT name<input name="token_name" required></label>
+        <label>PAT secret<input name="token_secret" type="password" required></label>
+      </div>
+      <div class="row">
+        <label>Project (optional)<input name="project"></label>
+        <label>Workbook contains (optional)<input name="workbook"></label>
+      </div>
+      <label class="check"><input type="checkbox" name="include_datasources" checked> Also query published data sources (VizQL Data Service)</label>
+      <div class="hint">Each view's underlying data becomes a table, grouped by workbook, so you can ask “summarize the Sales Overview dashboard”. The token stays in server memory only.</div>
+      <button class="btn primary">Sign in &amp; load</button>
+    </form>
+    <div class="modal-status" id="modalStatus"></div>
+  </div>
+</div>
+
+<template id="answerTpl">
+  <article class="answer">
+    <div class="headline"></div>
+    <div class="notes"></div>
+    <div class="filters"></div>
+    <div class="kpis"></div>
+    <div class="charts"></div>
+    <ul class="insights"></ul>
+    <details class="datatable"><summary>Show data</summary><div class="tablewrap"></div></details>
+    <footer class="interp"></footer>
+    <div class="chips followups"></div>
+  </article>
+</template>
+
+<script src="/static/app.js"></script>
+</body>
+</html>
