@@ -11,34 +11,53 @@
 <body>
 <header class="topbar">
   <div class="brand"><span class="logo">◆</span> Insight Engine</div>
+  <nav class="views" id="viewNav">
+    <button data-view="ask" class="active">Ask</button>
+    <button data-view="metrics">Metrics</button>
+  </nav>
   <div class="model-badge" id="modelBadge" title="The language model runs locally: TF-IDF features + logistic regression trained from scratch. No external LLM.">Own NLU model · loading…</div>
 </header>
 
 <div class="layout">
   <aside class="sidebar">
-    <button class="btn primary full" id="openConnect">＋ Connect data</button>
-    <div class="side-label">Data sources</div>
+    <button class="btn primary full" id="newChat">＋ New chat</button>
+    <div class="side-label">Chats <button class="linkbtn tiny" id="clearChats" title="Delete all chats">Clear</button></div>
+    <div id="chatList" class="chat-list"></div>
+
+    <div class="side-label">Data <button class="linkbtn tiny" id="openConnect">＋ Connect</button></div>
     <div id="sources" class="sources"></div>
-    <div class="side-label">Ask about</div>
-    <div class="scope" id="scope">
-      <label><input type="radio" name="scope" value="" checked> Auto-detect table</label>
-    </div>
+    <label class="auto-scope"><input type="radio" name="scope" value="" checked> Auto-detect table</label>
   </aside>
 
-  <main class="main">
-    <div id="thread" class="thread">
-      <section class="welcome" id="welcome">
-        <h1>Ask your data anything.</h1>
-        <p>Connect a database, a file, a URL or Tableau Cloud, then ask in plain English. You get the numbers, charts and the story behind them, all computed locally by Insight Engine's own model.</p>
-        <div class="chips" id="welcomeChips"></div>
-      </section>
-    </div>
-
+  <!-- ASK VIEW -->
+  <main class="main" id="askView">
+    <div id="thread" class="thread"></div>
     <form class="composer" id="composer">
       <div class="scope-pill" id="scopePill" title="Table the question will run on">Auto</div>
-      <input id="q" autocomplete="off" placeholder="e.g. top 5 customers by profit in 2024" />
+      <input id="q" autocomplete="off" placeholder="e.g. why did sales change last month?" />
       <button class="btn primary" type="submit">Ask</button>
     </form>
+  </main>
+
+  <!-- METRICS VIEW (Pulse-style) -->
+  <main class="main hidden" id="metricsView">
+    <div class="metrics-wrap">
+      <div class="metrics-toolbar">
+        <div>
+          <h1>Metrics</h1>
+          <div class="hint">Every measure with a date becomes a metric. Each one is compared with an earlier period and explained automatically.</div>
+        </div>
+        <div class="controls">
+          <label>Time grain
+            <select id="grainSel"><option value="">Auto</option><option value="D">Day</option><option value="W">Week</option>
+              <option value="M">Month</option><option value="Q">Quarter</option><option value="Y">Year</option></select></label>
+          <label>Compare to
+            <select id="compareSel"><option value="prev">Previous period</option><option value="yoy">Same period last year</option></select></label>
+        </div>
+      </div>
+      <div id="metricGrid" class="metric-grid"></div>
+      <div id="metricDetail" class="metric-detail hidden"></div>
+    </div>
   </main>
 </div>
 
@@ -57,15 +76,36 @@
     </div>
 
     <form class="tab-body" data-body="sql">
-      <label>Connection URL
-        <input name="url" required placeholder="postgresql+psycopg2://user:pass@host:5432/db">
-      </label>
-      <div class="hint">Works with any SQLAlchemy URL: PostgreSQL, MySQL, SQL Server, SQLite, Snowflake, BigQuery, Redshift, Oracle. Install the matching driver first (see README).</div>
-      <div class="row">
-        <label>Schema (optional)<input name="db_schema" placeholder="public"></label>
-        <label>Only these tables (optional)<input name="tables" placeholder="orders, customers"></label>
+      <div class="segmented" id="dbMode">
+        <button type="button" data-mode="single" class="active">Single database</button>
+        <button type="button" data-mode="multi">Multiple databases</button>
       </div>
-      <label>Or a custom SQL query (optional)<textarea name="query" rows="3" placeholder="SELECT * FROM sales WHERE year >= 2023"></textarea></label>
+
+      <div class="mode-single">
+        <label>Connection URL
+          <input name="url" placeholder="postgresql+psycopg2://user:pass@host:5432/sales">
+        </label>
+        <div class="hint">Works with any SQLAlchemy URL: PostgreSQL, MySQL, SQL Server, SQLite, Snowflake, BigQuery, Redshift, Oracle.</div>
+        <div class="row">
+          <label>Schema (optional)<input name="db_schema" placeholder="public"></label>
+          <label>Only these tables (optional)<input name="tables" placeholder="orders, customers"></label>
+        </div>
+        <label>Or a custom SQL query (optional)<textarea name="query" rows="3" placeholder="SELECT * FROM sales WHERE year >= 2023"></textarea></label>
+      </div>
+
+      <div class="mode-multi hidden">
+        <label>Connection URLs, one per line
+          <textarea name="urls" rows="4" placeholder="postgresql+psycopg2://user:pass@host/sales_india&#10;postgresql+psycopg2://user:pass@host/sales_us&#10;mysql+pymysql://user:pass@host2/crm"></textarea>
+        </label>
+        <div class="or">or find every database on one server</div>
+        <div class="row align-end">
+          <label>Server URL<input name="server_url" placeholder="postgresql+psycopg2://user:pass@host:5432/postgres"></label>
+          <button type="button" class="btn" id="discoverBtn">Find databases</button>
+        </div>
+        <div id="dbList" class="db-list"></div>
+        <label class="check"><input type="checkbox" name="combine" checked> <span>Combine tables that have the same name and columns across databases (adds a <code>source_database</code> column, so you can compare databases)</span></label>
+      </div>
+
       <label>Display name (optional)<input name="name" placeholder="Sales warehouse"></label>
       <button class="btn primary">Connect</button>
     </form>
@@ -94,7 +134,7 @@
       </div>
       <div class="row">
         <label>PAT name<input name="token_name" required></label>
-        <label>PAT secret<input name="token_secret" type="password" required></label>
+        <label>PAT secret<input name="token_secret" type="password" autocomplete="off" required></label>
       </div>
       <div class="row">
         <label>Project (optional)<input name="project"></label>
@@ -115,9 +155,11 @@
     <div class="filters"></div>
     <div class="kpis"></div>
     <div class="charts"></div>
-    <ul class="insights"></ul>
+    <section class="pulse"></section>
+    <details class="details"><summary>Analysis details</summary><ul class="insights"></ul></details>
     <details class="datatable"><summary>Show data</summary><div class="tablewrap"></div></details>
     <footer class="interp"></footer>
+    <div class="followups-label">Ask a follow-up</div>
     <div class="chips followups"></div>
   </article>
 </template>

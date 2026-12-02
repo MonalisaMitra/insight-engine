@@ -173,3 +173,53 @@ def test_feedback_retrains(client, tmp_path, monkeypatch):
         client.post("/api/feedback", json={"question": "sales heatmap", "masked": masked, "intent": target})
     assert im.model.predict(masked)[0] == target
     im.model.train()  # restore a clean model for other tests
+
+
+# ---------------------------------------------------------------- v2: multi-database, pulse, metrics
+def _mkdb(path, base, seed):
+    import numpy as np
+    rng = np.random.default_rng(seed)
+    d = pd.date_range("2024-01-01", "2025-06-30", freq="D")
+    df = pd.DataFrame({"order_date": rng.choice(d, 800), "product": rng.choice(["Latte", "Mocha", "Espresso"], 800),
+                       "revenue": rng.gamma(2, base, 800).round(2)})
+    with sqlite3.connect(path) as con:
+        df.to_sql("orders", con, index=False)
+    return df
+
+
+def test_multi_database(client, tmp_path):
+    a = _mkdb(tmp_path / "shop_kolkata.db", 100, 1)
+    b = _mkdb(tmp_path / "shop_mumbai.db", 150, 2)
+    r = client.post("/api/connect/sql-multi", json={"urls": [f"sqlite:///{tmp_path}/shop_kolkata.db", f"sqlite:///{tmp_path}/shop_mumbai.db"],
+                                                    "combine": True, "name": "Shops"})
+    assert r.status_code == 200, r.text
+    names = [t["name"] for t in r.json()["source"]["tables"]]
+    assert "shop_kolkata.orders" in names and "orders (all databases)" in names
+    combined = catalog.get("orders (all databases)").df
+    assert len(combined) == len(a) + len(b) and set(combined.source_database) == {"shop_kolkata", "shop_mumbai"}
+    ans = ask(client, "compare shop_kolkata vs shop_mumbai revenue", sid="mdb")
+    assert ans["interpretation"]["table"] == "orders (all databases)"
+    assert ans["interpretation"]["intent"] == "compare"
+    assert "shop_mumbai" in ans["headline"]
+
+
+def test_pulse_in_answers(client):
+    r = ask(client, "how are sales doing?", sid="p1", table="orders")
+    p = r["pulse"]
+    d = orders()
+    nov = d[(d.order_date >= "2025-11-01")].sales.sum()
+    assert p["value_fmt"] == f"{nov / 1e3:.1f}K"
+    kinds = {c["type"] for c in p["cards"]}
+    assert "pop" in kinds and ({"drivers", "detractors"} & kinds)
+    assert len(p["summary"]) >= 2
+
+
+def test_metrics_endpoints(client):
+    ms = client.get("/api/metrics").json()["metrics"]
+    names = [m["metric"]["name"] for m in ms]
+    assert "Sales" in names and "Avg Discount" in names
+    disc = next(m for m in ms if m["metric"]["name"] == "Avg Discount")
+    assert disc["delta_fmt"].endswith("pts")
+    sales = next(m for m in ms if m["metric"]["name"] == "Sales")
+    det = client.get(f"/api/metrics/{sales['metric']['id']}?grain=Q&compare=yoy").json()
+    assert det["grain"] == "Q" and "last year" in det["compare_label"] and det["history"]["labels"]

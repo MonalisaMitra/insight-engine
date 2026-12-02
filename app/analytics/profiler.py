@@ -96,7 +96,8 @@ def profile_table(df: pd.DataFrame) -> dict:
                 role = "dimension"
             elif ID_PAT.search(c) and (nunique > 0.5 * max(n, 1)):
                 role = "id"
-            elif pd.api.types.is_integer_dtype(s) and nunique <= 7 and n > 50 and not any(h in c.lower() for h in PRIMARY_MEASURE_HINTS):
+            elif pd.api.types.is_integer_dtype(s) and nunique <= 7 and n > 50 and \
+                    re.search(r"(rating|score|level|tier|grade|stars?|class|priority|rank|segment|flag|^is_|^has_|status|type|code|month|quarter|week|day)", c, re.I):
                 role = "dimension"  # e.g. rating 1-5, flags
             else:
                 role = "measure"

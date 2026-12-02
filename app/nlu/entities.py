@@ -268,10 +268,12 @@ def _match_columns(tokens, consumed, idx: TableIndex):
     return hits
 
 
-def _match_values(tokens, consumed, idx: TableIndex):
+def _match_values(tokens, consumed, idx: TableIndex, multi_only: bool = False):
     hits = []
     consumed = list(consumed)
     for i, j, phrase in _ngrams(tokens, consumed, 4):
+        if multi_only and (j - i < 2 or phrase not in idx.values):
+            continue
         if any(t.isupper() for t in tokens[i:j]) or phrase in STOPWORDS:
             continue
         hit = idx.values.get(phrase)
@@ -293,7 +295,7 @@ def _match_named(tokens, names: list[str], cutoff=88):
     for name in names:
         full = norm(name)
         lookup[full] = name
-        for part in re.split(r"\s*/\s*|\s*-\s*|\(|\)", str(name)):
+        for part in re.split(r"\s*/\s*|\s*-\s*|\(|\)|\.", str(name)):
             p = norm(part)
             if p and p not in HARD_STOP and len(p) >= 3:
                 lookup.setdefault(p, name)
@@ -350,6 +352,16 @@ def extract(question: str, catalog, context_table: str | None = None) -> Extract
         group_hit = _match_named(tokens, list(groups.keys()), cutoff=85)
     table_hit = _match_named(tokens, [t.name for t in tables], cutoff=88)
 
+    # two or more database names in one question -> compare them in the combined cross-database table
+    force_tables = None
+    for t in tables:
+        if "source_database" in t.df.columns:
+            idx_c = get_index(t)
+            hits = {v for _, _, col, v in _match_values(tokens, [False] * len(tokens), idx_c) if col == "source_database"}
+            if len(hits) >= 2:
+                force_tables, group_hit, table_hit = [t], None, None
+                break
+
     if group_hit and (not table_hit or (group_hit[2] - group_hit[1]) >= (table_hit[2] - table_hit[1])):
         ex.group = group_hit[0]
         for k in range(group_hit[1], group_hit[2]):
@@ -365,7 +377,14 @@ def extract(question: str, catalog, context_table: str | None = None) -> Extract
         phrase = " ".join(tokens[i:j])
         near_table_word = any(w in tokens[max(0, i - 2):j + 2] for w in ("table", "dataset", "view", "sheet", "data"))
         col_score = max((sc for _, sc in idx.aliases.get(phrase, [])), default=0)
-        if col_score >= 97 and not near_table_word and len(catalog.get(tname).df.columns) > 1:
+        ctx_t = catalog.get(context_table) if context_table else None
+        if ctx_t is not None and ctx_t.name != tname:
+            # the word is an exact column of the table the user is working in -> keep it a column there
+            if max((sc for _, sc in get_index(ctx_t).aliases.get(phrase, [])), default=0) >= 97 and not near_table_word:
+                tname = None
+        if tname is None:
+            pass
+        elif col_score >= 97 and not near_table_word and len(catalog.get(tname).df.columns) > 1:
             table_hint = tname
         else:
             ex.table, ex.table_explicit = tname, True
@@ -375,19 +394,24 @@ def extract(question: str, catalog, context_table: str | None = None) -> Extract
                 span_id[k] = ("t", i)
 
     # ---- score candidate tables by how well the question matches their columns/values
-    candidates = [catalog.get(ex.table)] if ex.table else (
+    candidates = force_tables or [catalog.get(ex.table)] if (force_tables or ex.table) else (
         [catalog.get(n) for n in groups.get(ex.group, [])] if ex.group else tables)
     best = None
     for t in candidates:
         if t is None:
             continue
         idx = get_index(t)
-        ch = _match_columns(tokens, consumed, idx)
-        c2 = list(consumed)
+        c0 = list(consumed)
+        vh_multi = _match_values(tokens, c0, idx, multi_only=True)   # exact multi-word values first ("sales india")
+        for i, j, *_ in vh_multi:
+            for k in range(i, j):
+                c0[k] = True
+        ch = _match_columns(tokens, c0, idx)
+        c2 = list(c0)
         for i, j, *_ in ch:
             for k in range(i, j):
                 c2[k] = True
-        vh = _match_values(tokens, c2, idx)
+        vh = vh_multi + _match_values(tokens, c2, idx)
         score = sum((10 if " ".join(tokens[h[0]:h[1]]) in GENERIC_TIME else h[3] * (h[1] - h[0])) for h in ch) + 60 * len(vh) + (25 if t.name == context_table else 0) + (30 if t.name == table_hint else 0) + min(len(t.df), 10**6) / 10**8
         if best is None or score > best[0]:
             best = (score, t, ch, vh)

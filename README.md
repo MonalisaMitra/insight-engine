@@ -30,7 +30,8 @@ Use **＋ Connect data** in the sidebar.
 
 | Source | What to enter | Notes |
 |---|---|---|
-| **Database** | Any SQLAlchemy URL | PostgreSQL, MySQL, SQL Server, SQLite, Snowflake, BigQuery, Redshift, Oracle. Install the driver listed in `requirements.txt`. You can limit it to certain tables or use a custom SQL query. |
+| **Database: single** | One SQLAlchemy URL | PostgreSQL, MySQL, SQL Server, SQLite, Snowflake, BigQuery, Redshift, Oracle. Install the driver listed in `requirements.txt`. You can limit it to certain tables or use a custom SQL query. |
+| **Database: multiple** | Several URLs (one per line, engines can be mixed), **or** one server URL + *Find databases* | Discovery works on PostgreSQL, MySQL/MariaDB, SQL Server, Snowflake and Redshift. Tables are named `database.table` and grouped per database. With *Combine* on, tables that share a name and columns across databases are stacked into `table (all databases)` with a `source_database` column, so you can ask "compare sales_india vs sales_us revenue". |
 | **File upload** | CSV, TSV, Excel (every sheet), JSON, Parquet | An Excel workbook becomes a *group*, so you can ask "summarize the Coffee Dashboard file". |
 | **Web / API** | A CSV or JSON URL | Works with published Google Sheets (`…/export?format=csv`) and REST endpoints. An optional auth header is supported. |
 | **Tableau Cloud / Server** | Server URL, site, Personal Access Token | See below. |
@@ -45,6 +46,31 @@ Use **＋ Connect data** in the sidebar.
 Loaded tables are held in memory (pandas). The default row cap is 200k per table; change `row_limit` in the connector calls.
 
 ---
+
+## Pulse-style insights
+
+Every answer about a measure gets a **Pulse block**, modelled on Tableau Pulse / Tableau Next:
+
+* **Metric tile**: the current period-to-date value, the change vs the previous period (or the same period last year), coloured good/bad by the metric's direction (costs and discounts are "lower is better"), with a sparkline.
+* **Insights summary**: a short story of what changed, why it changed, and what is notable.
+* **Ranked insight cards**, each with its own chart:
+
+| Card | What it detects |
+|---|---|
+| Period over period change | current vs previous period / year ago, with like-for-like dates when the period is still in progress |
+| Top drivers / Top detractors | which dimension values explain the change (with offsetting moves called out) |
+| Unusual change | the latest period sits outside the range the recent trend predicts |
+| Record high / Record low | the best or worst period on record |
+| Trend change / Current trend | slope of the last 6 periods vs the 6 before |
+| Top contributors | who makes up the current value |
+| Concentrated contribution | one segment is more than half of the metric |
+| Biggest movers | for averages and rates (changes shown in percentage points) |
+
+The **Metrics** tab is a Pulse-style home page: every measure with a date becomes a metric card. You can switch the time grain (day to year) and the comparison (previous period / same period last year), and click any card for the full set of insights, the history chart and follow-up questions.
+
+## Chat history
+
+Chats are listed in the sidebar and saved **in your browser** (localStorage). They survive page reloads and server redeploys, and nobody else using the same deployment can see them, because the app has no login. *New chat* starts a fresh conversation; ✕ deletes one; *Clear* deletes all.
 
 ## How it works (no LLM)
 

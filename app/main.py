@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import time
 import traceback
 
@@ -17,7 +18,9 @@ from pydantic import BaseModel
 
 from .analytics.engine import run
 from .catalog import catalog
-from .connectors import load_file, load_sql, load_tableau, load_url
+from .analytics import pulse
+from .analytics.common import apply_filters
+from .connectors import discover_databases, load_file, load_sql, load_sql_multi, load_tableau, load_url
 from .demo_data import build_demo_db
 from .nlu.intent_model import DATA_DIR, INTENTS, model
 from .nlu.parser import parse
@@ -118,6 +121,35 @@ async def connect_file(files: list[UploadFile] = File(...)):
     return out
 
 
+class MultiSQLReq(BaseModel):
+    urls: list[str] | None = None
+    server_url: str | None = None
+    databases: list[str] | None = None
+    name: str | None = None
+    combine: bool = True
+    row_limit: int = 200_000
+
+
+@app.post("/api/connect/sql-multi")
+def connect_sql_multi(r: MultiSQLReq):
+    urls = [u.strip() for u in (r.urls or []) if u.strip()]
+    name = r.name or (f"{len(urls)} databases" if urls else (r.server_url or "Server").split("@")[-1].split("/")[0])
+    return _add(name, "multi-db", load_sql_multi, urls=urls, server_url=r.server_url or None,
+                databases=r.databases or None, combine=r.combine, row_limit=r.row_limit)
+
+
+class DiscoverReq(BaseModel):
+    server_url: str
+
+
+@app.post("/api/discover-databases")
+def discover(r: DiscoverReq):
+    try:
+        return {"databases": discover_databases(r.server_url)}
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(400, f"Could not list databases: {e}") from e
+
+
 class URLReq(BaseModel):
     url: str
     name: str | None = None
@@ -212,9 +244,82 @@ def ask(r: AskReq):
     interp["intent_label"] = INTENT_LABELS.get(plan.intent, plan.intent)
     interp["alternatives"] = [{"intent": i, "label": INTENT_LABELS.get(i, i), "p": p} for i, p in plan.alternatives]
     out["interpretation"] = interp
+    try:
+        p = pulse_for_answer(plan, table, q)
+        if p:
+            out["pulse"] = {k: p[k] for k in ("metric", "value_fmt", "delta_fmt", "pct_fmt", "sentiment", "period_label",
+                                              "compare_label", "spark", "summary", "cards", "grain_name")}
+    except Exception:  # noqa: BLE001
+        log.warning("pulse failed: %s", traceback.format_exc())
     out["suggestions"] = suggestions_for(table, plan) if table else []
     out["elapsed_ms"] = int((time.time() - t0) * 1000)
     return clean(out)
+
+
+# ------------------------------------------------------------------ pulse-style metrics
+PULSE_INTENTS = {"aggregate", "trend", "overview", "breakdown", "top_n"}
+
+
+def _metric_followups(m: pulse.Metric) -> list[str]:
+    meas = (m.measure or "records").replace("_", " ")
+    out = [f"what drives {meas}?" if m.measure else f"number of records by {m.dims[0]}" if m.dims else "summarize"]
+    if m.dims:
+        out.append(f"{meas} by {m.dims[0].replace('_', ' ')}")
+    out += [f"forecast {meas} for next 6 months", f"any anomalies in {meas}?"]
+    if len(m.dims) > 1:
+        out.append(f"top 5 {m.dims[1].replace('_', ' ')} by {meas}")
+    return out
+
+
+@app.get("/api/metrics")
+def metrics(grain: str | None = None, compare: str = "prev"):
+    out = []
+    for m in pulse.define_metrics(catalog):
+        t = catalog.get(m.table)
+        try:
+            a = pulse.analyze(t.df, m, grain, compare)
+        except Exception:  # noqa: BLE001
+            log.warning("metric %s failed: %s", m.id, traceback.format_exc())
+            continue
+        if not a:
+            continue
+        out.append({k: a[k] for k in ("metric", "value_fmt", "delta_fmt", "pct_fmt", "sentiment", "period_label",
+                                      "compare_label", "spark", "headline", "grain", "allowed_grains", "complete")}
+                   | {"top_insight": next((c for c in a["cards"] if c["type"] != "pop"), None)})
+    return clean({"metrics": out})
+
+
+@app.get("/api/metrics/{metric_id}")
+def metric_detail(metric_id: str, grain: str | None = None, compare: str = "prev"):
+    m = next((x for x in pulse.define_metrics(catalog) if x.id == metric_id), None)
+    if not m:
+        raise HTTPException(404, "Unknown metric")
+    t = catalog.get(m.table)
+    a = pulse.analyze(t.df, m, grain, compare)
+    s = pulse._series(t.df.dropna(subset=[m.date_col]), m, a["grain"])
+    from .analytics.common import period_label
+    a["history"] = {"type": "line", "title": f"{m.name} by {a['grain_name']}",
+                    "labels": [period_label(i, a["grain"]) for i in s.index],
+                    "series": [{"name": m.name, "data": [None if v != v else float(v) for v in s.values]}],
+                    "format": "percent" if (m.measure and pulse.is_pct_col(m.measure, t.df[m.measure])) else "number"}
+    a["followups"] = _metric_followups(m)
+    return clean(a)
+
+
+def pulse_for_answer(plan, table, question: str) -> dict | None:
+    if plan.intent not in PULSE_INTENTS or plan.group or not table or not table.profile["dates"]:
+        return None
+    prof = table.profile
+    measure = plan.measures[0] if plan.measures else (None if plan.agg == "count" else prof["primary_measure"])
+    m = pulse.make_metric(table, measure, plan.agg if plan.measures else None, plan.date_col, plan.dimensions)
+    if not m:
+        return None
+    df, _ = apply_filters(table.df, plan, prof)
+    if df[m.date_col].notna().sum() < 3:
+        return None
+    compare = "yoy" if re.search(r"\b(yoy|year over year|same period|vs last year|than last year)\b", question, re.I) else "prev"
+    a = pulse.analyze(df, m, plan.grain, compare, dims_priority=plan.dimensions)
+    return a or None
 
 
 # ------------------------------------------------------------------ learning
