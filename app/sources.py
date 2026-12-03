@@ -1,0 +1,505 @@
+"""Source registry for the Data Connection Wizard.
+
+Every source type declares the form fields it needs and implements:
+  list_objects(config, files) -> [{"name", "kind", "detail"}]   (step 1 "Test & continue" -> step 2)
+  load(config, objects, files) -> (frames, warnings)            frames = [(name, DataFrame, group, kind)]
+Files arrive as [(filename, bytes)] and are persisted in the store, so file connections survive restarts.
+"""
+from __future__ import annotations
+
+import io
+import json
+import os
+import re
+from urllib.parse import quote
+
+import httpx
+import pandas as pd
+from sqlalchemy import MetaData, Table, create_engine, inspect, select, text
+from sqlalchemy.engine import URL
+
+ROW_LIMIT = int(os.environ.get("IE_ROW_LIMIT", 200_000))
+
+# ====================================================================== field specs (drive the UI form)
+F_HOST = {"key": "host", "label": "Host", "placeholder": "db.example.com", "required": True}
+F_DB = {"key": "database", "label": "Database", "placeholder": "production_db", "required": True}
+F_USER = {"key": "username", "label": "Username", "placeholder": "app_user", "required": True}
+F_PASS = {"key": "password", "label": "Password", "type": "password", "secret": True}
+F_SCHEMA = {"key": "schema", "label": "Schema (optional)", "placeholder": "all schemas", "advanced": True}
+
+
+def _port(p):
+    return {"key": "port", "label": "Port", "default": str(p), "half": True}
+
+
+SOURCE_TYPES: dict[str, dict] = {
+    # ---------------------------------------------------------------- databases
+    "mysql": {"label": "MySQL", "group": "databases", "icon": "mysql",
+              "fields": [{**F_HOST, "half": True}, _port(3306), F_DB, {**F_USER, "half": True}, {**F_PASS, "half": True}]},
+    "postgresql": {"label": "PostgreSQL", "group": "databases", "icon": "postgresql",
+                   "fields": [{**F_HOST, "half": True}, _port(5432), F_DB, {**F_USER, "half": True}, {**F_PASS, "half": True},
+                              F_SCHEMA, {"key": "sslmode", "label": "SSL mode", "default": "prefer", "advanced": True,
+                                         "options": ["disable", "prefer", "require", "verify-full"]}]},
+    "mssql": {"label": "Microsoft SQL Server", "group": "databases", "icon": "mssql",
+              "fields": [{**F_HOST, "half": True}, _port(1433), F_DB, {**F_USER, "half": True}, {**F_PASS, "half": True}, F_SCHEMA]},
+    "oracle": {"label": "Oracle", "group": "databases", "icon": "oracle",
+               "fields": [{**F_HOST, "half": True}, _port(1521),
+                          {"key": "database", "label": "Service name", "placeholder": "ORCLPDB1", "required": True},
+                          {**F_USER, "half": True}, {**F_PASS, "half": True}, F_SCHEMA]},
+    "rds_mysql": {"label": "AWS RDS MySQL", "group": "databases", "icon": "aws",
+                  "fields": [{**F_HOST, "placeholder": "mydb.abc123.ap-south-1.rds.amazonaws.com", "half": True}, _port(3306), F_DB,
+                             {**F_USER, "half": True}, {**F_PASS, "half": True},
+                             {"key": "ssl", "label": "Use SSL", "type": "checkbox", "default": True, "advanced": True}]},
+    "sqlite": {"label": "SQLite file", "group": "databases", "icon": "sqlite", "upload": [".db", ".sqlite", ".sqlite3"],
+               "fields": []},
+    "sql_url": {"label": "Other (connection URL)", "group": "databases", "icon": "db",
+                "fields": [{"key": "url", "label": "SQLAlchemy URL", "secret": True, "required": True,
+                            "placeholder": "snowflake://user:pass@account/db/schema?warehouse=WH"}, F_SCHEMA]},
+    # ---------------------------------------------------------------- files
+    "excel": {"label": "Excel workbook", "group": "files", "icon": "excel", "upload": [".xlsx", ".xlsm", ".xls"], "fields": []},
+    "csv": {"label": "Text / CSV", "group": "files", "icon": "csv", "upload": [".csv", ".tsv", ".txt", ".json"], "fields": []},
+    "xml": {"label": "XML", "group": "files", "icon": "xml", "upload": [".xml"], "fields": []},
+    "folder": {"label": "Folder", "group": "files", "icon": "folder", "upload": "folder", "fields": []},
+    "pdf": {"label": "PDF", "group": "files", "icon": "pdf", "upload": [".pdf"], "fields": []},
+    "parquet": {"label": "Parquet", "group": "files", "icon": "parquet", "upload": [".parquet"], "fields": []},
+    "sharepoint": {"label": "SharePoint folder", "group": "files", "icon": "sharepoint",
+                   "fields": [{"key": "site_url", "label": "Site URL", "placeholder": "https://contoso.sharepoint.com/sites/Finance", "required": True},
+                              {"key": "folder_path", "label": "Folder path", "placeholder": "Shared Documents/Reports", "required": True},
+                              {"key": "tenant_id", "label": "Tenant ID", "required": True, "half": True},
+                              {"key": "client_id", "label": "Client (app) ID", "required": True, "half": True},
+                              {"key": "client_secret", "label": "Client secret", "type": "password", "secret": True, "required": True}],
+                   "hint": "Uses a Microsoft Entra app registration with the Graph Sites.Read.All application permission."},
+    "web": {"label": "Web / API URL", "group": "files", "icon": "web",
+            "fields": [{"key": "url", "label": "URL", "placeholder": "https://…/export?format=csv", "required": True},
+                       {"key": "auth", "label": "Authorization header (optional)", "type": "password", "secret": True}]},
+    # ---------------------------------------------------------------- MCP / apps
+    "tableau": {"label": "Tableau", "group": "mcp", "icon": "tableau",
+                "fields": [{"key": "server_url", "label": "Server URL", "placeholder": "https://prod-apnortheast-a.online.tableau.com", "required": True},
+                           {"key": "site", "label": "Site (content URL)", "placeholder": "mycompany", "half": True},
+                           {"key": "project", "label": "Project (optional)", "half": True},
+                           {"key": "token_name", "label": "PAT name", "required": True, "half": True},
+                           {"key": "token_secret", "label": "PAT secret", "type": "password", "secret": True, "required": True, "half": True}],
+                "hint": "Views (worksheets & dashboards) and published data sources appear as objects in the next step."},
+    "salesforce": {"label": "Salesforce", "group": "mcp", "icon": "salesforce",
+                   "fields": [{"key": "username", "label": "Username", "placeholder": "you@company.com", "half": True},
+                              {"key": "password", "label": "Password", "type": "password", "secret": True, "half": True},
+                              {"key": "security_token", "label": "Security token", "type": "password", "secret": True, "half": True},
+                              {"key": "domain", "label": "Domain", "default": "login", "options": ["login", "test"], "half": True},
+                              {"key": "instance_url", "label": "…or Instance URL", "placeholder": "https://mycompany.my.salesforce.com", "advanced": True},
+                              {"key": "access_token", "label": "…with Access token", "type": "password", "secret": True, "advanced": True}],
+                   "hint": "Sign in with username + password + security token, or paste an instance URL and OAuth access token."},
+}
+
+
+def public_types() -> list[dict]:
+    return [{"id": k, **{kk: vv for kk, vv in v.items()}} for k, v in SOURCE_TYPES.items()]
+
+
+# ====================================================================== databases
+def db_url(type_: str, c: dict) -> tuple[str | URL, dict]:
+    args: dict = {}
+    port = int(c.get("port") or {"mysql": 3306, "rds_mysql": 3306, "postgresql": 5432, "mssql": 1433, "oracle": 1521}.get(type_, 0)) or None
+    common = dict(username=c.get("username") or None, password=c.get("password") or None, host=c.get("host"), port=port)
+    if type_ in ("mysql", "rds_mysql"):
+        url = URL.create("mysql+pymysql", database=c.get("database"), **common)
+        if type_ == "rds_mysql" and c.get("ssl", True) not in (False, "false", "off", 0):
+            args["connect_args"] = {"ssl": {"check_hostname": False}}
+    elif type_ == "postgresql":
+        url = URL.create("postgresql+psycopg2", database=c.get("database"), **common,
+                         query={"sslmode": c.get("sslmode") or "prefer"})
+    elif type_ == "mssql":
+        url = URL.create("mssql+pymssql", database=c.get("database"), **common)
+    elif type_ == "oracle":
+        url = URL.create("oracle+oracledb", **common, query={"service_name": c.get("database") or ""})
+    elif type_ == "sql_url":
+        url = c["url"]
+    else:
+        raise ValueError(f"Unknown database type {type_}")
+    return url, args
+
+
+def _engine(type_, c, files):
+    if type_ == "sqlite":
+        if not files:
+            raise ValueError("Upload a SQLite database file.")
+        path = _sqlite_path(files[0])
+        return create_engine(f"sqlite:///{path}")
+    url, args = db_url(type_, c)
+    return create_engine(url, pool_pre_ping=True, **args)
+
+
+def _sqlite_path(f) -> str:
+    import hashlib
+    import tempfile
+    name, data = f
+    p = os.path.join(tempfile.gettempdir(), f"ie_{hashlib.md5(data).hexdigest()}.sqlite")
+    if not os.path.exists(p):
+        with open(p, "wb") as fh:
+            fh.write(data)
+    return p
+
+
+SYSTEM_SCHEMAS = {"information_schema", "pg_catalog", "pg_toast", "sys", "mysql", "performance_schema", "guest",
+                  "db_owner", "db_accessadmin", "db_securityadmin", "db_ddladmin", "db_backupoperator",
+                  "db_datareader", "db_datawriter", "db_denydatareader", "db_denydatawriter", "ctxsys", "mdsys",
+                  "outln", "system", "xdb", "wmsys", "ordsys", "dbsnmp", "appqossys", "audsys", "gsmadmin_internal"}
+
+
+def _db_objects(type_, c, files):
+    eng = _engine(type_, c, files)
+    try:
+        with eng.connect() as cx:
+            cx.execute(text("SELECT 1" if eng.dialect.name != "oracle" else "SELECT 1 FROM dual"))
+        insp = inspect(eng)
+        default = insp.default_schema_name
+        schemas = [c["schema"]] if c.get("schema") else [s for s in insp.get_schema_names()
+                                                         if s.lower() not in SYSTEM_SCHEMAS and not s.lower().startswith(("pg_", "apex_"))]
+        if eng.dialect.name == "oracle" and not c.get("schema"):
+            schemas = [default]
+        out = []
+        for s in schemas[:20]:
+            sch = None if s == default else s
+            for kind, names in (("table", insp.get_table_names(schema=sch)), ("view", insp.get_view_names(schema=sch))):
+                for n in names:
+                    try:
+                        ncols = len(insp.get_columns(n, schema=sch))
+                    except Exception:  # noqa: BLE001
+                        ncols = None
+                    out.append({"name": f"{s}.{n}" if sch else n, "kind": kind,
+                                "detail": f"{ncols} columns" if ncols is not None else ""})
+        return out, {"dialect": eng.dialect.name, "server_version": ".".join(map(str, eng.dialect.server_version_info or ()))}
+    finally:
+        eng.dispose()
+
+
+def _db_load(type_, c, objects, files, limit=None):
+    limit = limit or ROW_LIMIT
+    eng = _engine(type_, c, files)
+    frames, warns = [], []
+    label = c.get("database") or (files[0][0] if files else "database")
+    try:
+        md = MetaData()
+        with eng.connect() as cx:
+            for o in objects:
+                name = o if isinstance(o, str) else o["name"]
+                sch, tbl = (name.split(".", 1) if "." in name and not _exists(eng, name) else (None, name))
+                try:
+                    t = Table(tbl, md, autoload_with=eng, schema=sch)
+                    df = pd.read_sql(select(t).limit(limit), cx)
+                    if len(df) == limit and limit == ROW_LIMIT:
+                        warns.append(f"'{name}' capped at {ROW_LIMIT:,} rows.")
+                    frames.append((name, df, label, "table"))
+                except Exception as e:  # noqa: BLE001
+                    warns.append(f"Could not read '{name}': {e}")
+    finally:
+        eng.dispose()
+    return frames, warns
+
+
+def _exists(eng, name):
+    try:
+        return inspect(eng).has_table(name)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def discover_databases(type_: str, c: dict) -> list[str]:
+    from .connectors.sql import discover_databases as disc
+    url, _ = db_url(type_, {**c, "database": c.get("database") or {"postgresql": "postgres", "mssql": "master"}.get(type_, "")})
+    return disc(url if isinstance(url, str) else url.render_as_string(hide_password=False))
+
+
+# ====================================================================== files
+def parse_file(filename: str, data: bytes) -> list[tuple[str, pd.DataFrame, str]]:
+    base, ext = os.path.splitext(os.path.basename(filename))
+    ext = ext.lower()
+    out = []
+    if ext in (".csv", ".txt"):
+        out.append((base, pd.read_csv(io.BytesIO(data), sep=None, engine="python"), "file"))
+    elif ext == ".tsv":
+        out.append((base, pd.read_csv(io.BytesIO(data), sep="\t"), "file"))
+    elif ext in (".xlsx", ".xlsm", ".xls"):
+        sheets = pd.read_excel(io.BytesIO(data), sheet_name=None)
+        for sh, df in sheets.items():
+            out.append((base if len(sheets) == 1 else f"{base} - {sh}", df, "sheet"))
+    elif ext == ".json":
+        from .connectors.files import _json_to_df
+        out.append((base, _json_to_df(data), "file"))
+    elif ext == ".parquet":
+        out.append((base, pd.read_parquet(io.BytesIO(data)), "file"))
+    elif ext == ".xml":
+        out.append((base, _read_xml(data), "file"))
+    elif ext == ".pdf":
+        out += _read_pdf(base, data)
+    else:
+        raise ValueError(f"Unsupported file type '{ext}'")
+    return [(n, df, k) for n, df, k in out if df is not None and not df.empty]
+
+
+def _read_xml(data: bytes) -> pd.DataFrame:
+    try:
+        df = pd.read_xml(io.BytesIO(data))
+        if len(df) > 1 and df.shape[1] > 1:
+            return df
+    except Exception:  # noqa: BLE001
+        pass
+    # fall back to the most repeated element that has child elements (e.g. <orders><order>…</order>…)
+    from lxml import etree
+    root = etree.fromstring(data)
+    counts: dict = {}
+    for el in root.iter():
+        if len(el):
+            counts[el.tag] = counts.get(el.tag, 0) + 1
+    tag = max(counts, key=counts.get)
+    rows = [{**el.attrib, **{c.tag: c.text for c in el if not len(c)}} for el in root.iter(tag)]
+    return pd.DataFrame(rows)
+
+
+def _read_pdf(base: str, data: bytes):
+    import pdfplumber
+    out = []
+    with pdfplumber.open(io.BytesIO(data)) as pdf:
+        for pno, page in enumerate(pdf.pages[:200], start=1):
+            for tno, tbl in enumerate(page.extract_tables() or [], start=1):
+                rows = [r for r in tbl if r and any(x not in (None, "") for x in r)]
+                if len(rows) < 2:
+                    continue
+                header = [str(h or f"col_{i}").strip().replace("\n", " ") for i, h in enumerate(rows[0])]
+                df = pd.DataFrame(rows[1:], columns=header)
+                out.append((f"{base} p{pno} t{tno}", df, "pdf_table"))
+    return out
+
+
+def _file_frames(files):
+    frames, warns = [], []
+    for fn, data in files:
+        try:
+            for name, df, kind in parse_file(fn, data):
+                frames.append((name, df, os.path.splitext(os.path.basename(fn))[0], kind))
+        except Exception as e:  # noqa: BLE001
+            warns.append(f"Skipped '{fn}': {e}")
+    return frames, warns
+
+
+# ---------------------------------------------------------------- SharePoint (Microsoft Graph)
+def _sp_files(c) -> list[tuple[str, bytes]]:
+    tok = httpx.post(f"https://login.microsoftonline.com/{c['tenant_id']}/oauth2/v2.0/token", data={
+        "grant_type": "client_credentials", "client_id": c["client_id"], "client_secret": c["client_secret"],
+        "scope": "https://graph.microsoft.com/.default"}, timeout=30)
+    tok.raise_for_status()
+    h = {"Authorization": f"Bearer {tok.json()['access_token']}"}
+    m = re.match(r"https://([^/]+)(/sites/[^/]+|/teams/[^/]+)?", c["site_url"].rstrip("/"))
+    if not m:
+        raise ValueError("Site URL should look like https://contoso.sharepoint.com/sites/Finance")
+    host, path = m.group(1), m.group(2) or ""
+    site = httpx.get(f"https://graph.microsoft.com/v1.0/sites/{host}:{path}", headers=h, timeout=30)
+    site.raise_for_status()
+    folder = re.sub(r"^/?(Shared Documents|Documents)/?", "", c["folder_path"].strip("/"))
+    url = f"https://graph.microsoft.com/v1.0/sites/{site.json()['id']}/drive/root" + (f":/{quote(folder)}:" if folder else "") + "/children"
+    items = httpx.get(url, headers=h, timeout=30)
+    items.raise_for_status()
+    out = []
+    for it in items.json().get("value", []):
+        name = it.get("name", "")
+        if "file" in it and os.path.splitext(name)[1].lower() in (".csv", ".tsv", ".txt", ".xlsx", ".xls", ".xlsm", ".json", ".parquet", ".xml", ".pdf"):
+            r = httpx.get(it["@microsoft.graph.downloadUrl"], timeout=120, follow_redirects=True)
+            r.raise_for_status()
+            out.append((name, r.content))
+    if not out:
+        raise ValueError("No supported files (CSV, Excel, JSON, Parquet, XML, PDF) found in that folder.")
+    return out
+
+
+def _web_frames(c):
+    from .connectors.url import load_url
+    headers = {"Authorization": c["auth"]} if c.get("auth") else None
+    frames, warns, _ = load_url(c["url"], headers=headers)
+    return frames, warns
+
+
+# ====================================================================== Tableau
+def _tableau_objects(c):
+    import tableauserverclient as TSC
+    auth = TSC.PersonalAccessTokenAuth(c["token_name"], c["token_secret"], site_id=c.get("site") or "")
+    server = TSC.Server(c["server_url"].rstrip("/"), use_server_version=True)
+    out = []
+    with server.auth.sign_in(auth):
+        for wb in TSC.Pager(server.workbooks):
+            if c.get("project") and (wb.project_name or "").lower() != c["project"].lower():
+                continue
+            server.workbooks.populate_views(wb)
+            for v in wb.views:
+                out.append({"name": f"{wb.name} / {v.name}", "kind": getattr(v, "sheet_type", None) or "view",
+                            "detail": wb.project_name or "", "ref": {"view_id": v.id}})
+            if len(out) > 500:
+                break
+        for ds in TSC.Pager(server.datasources):
+            if c.get("project") and (ds.project_name or "").lower() != c["project"].lower():
+                continue
+            out.append({"name": f"{ds.name} (data source)", "kind": "datasource", "detail": ds.project_name or "",
+                        "ref": {"datasource_id": ds.id}})
+    return out
+
+
+def _tableau_load(c, objects):
+    import tableauserverclient as TSC
+    auth = TSC.PersonalAccessTokenAuth(c["token_name"], c["token_secret"], site_id=c.get("site") or "")
+    server = TSC.Server(c["server_url"].rstrip("/"), use_server_version=True)
+    frames, warns = [], []
+    with server.auth.sign_in(auth):
+        vds = server.server_address.rstrip("/") + "/api/v1/vizql-data-service"
+        hdr = {"X-Tableau-Auth": server.auth_token, "Content-Type": "application/json"}
+        for o in objects:
+            ref = (o.get("ref") or {}) if isinstance(o, dict) else {}
+            name = o["name"] if isinstance(o, dict) else o
+            try:
+                if ref.get("view_id"):
+                    v = server.views.get_by_id(ref["view_id"])
+                    server.views.populate_csv(v)
+                    df = pd.read_csv(io.BytesIO(b"".join(v.csv))).head(ROW_LIMIT)
+                    frames.append((name, df, name.split(" / ")[0], "view"))
+                elif ref.get("datasource_id"):
+                    meta = httpx.post(f"{vds}/read-metadata", headers=hdr, json={"datasource": {"datasourceLuid": ref["datasource_id"]}}, timeout=60)
+                    meta.raise_for_status()
+                    fields = [f.get("fieldCaption") or f.get("fieldName") for f in meta.json().get("data", [])][:60]
+                    q = httpx.post(f"{vds}/query-datasource", headers=hdr, timeout=180, json={
+                        "datasource": {"datasourceLuid": ref["datasource_id"]},
+                        "query": {"fields": [{"fieldCaption": f} for f in fields if f]},
+                        "options": {"returnFormat": "OBJECTS", "disaggregate": False}})
+                    q.raise_for_status()
+                    frames.append((name, pd.DataFrame(q.json().get("data", [])).head(ROW_LIMIT), "Published data sources", "datasource"))
+            except Exception as e:  # noqa: BLE001
+                warns.append(f"'{name}' skipped: {e}")
+    return frames, warns
+
+
+# ====================================================================== Salesforce
+COMMON_SF = ["Account", "Opportunity", "Lead", "Contact", "Case", "Campaign", "OpportunityLineItem", "Product2",
+             "Order", "OrderItem", "Contract", "Quote", "Task", "Event", "User", "Asset"]
+SF_SKIP = re.compile(r"(History|Share|Feed|ChangeEvent|Tag|__mdt|__e|__x|Event$|Stream|Snapshot)$")
+
+
+def _sf(c):
+    from simple_salesforce import Salesforce
+    if c.get("instance_url") and c.get("access_token"):
+        return Salesforce(instance_url=c["instance_url"], session_id=c["access_token"])
+    return Salesforce(username=c["username"], password=c["password"], security_token=c.get("security_token") or "",
+                      domain=c.get("domain") or "login")
+
+
+def _sf_objects(c):
+    sf = _sf(c)
+    objs = [o for o in sf.describe()["sobjects"] if o.get("queryable") and not SF_SKIP.search(o["name"])
+            and (o.get("layoutable") or o["name"] in COMMON_SF)]
+    objs.sort(key=lambda o: (COMMON_SF.index(o["name"]) if o["name"] in COMMON_SF else 99, not o.get("custom"), o["label"]))
+    return [{"name": o["name"], "kind": "custom object" if o.get("custom") else "object", "detail": o["label"]} for o in objs]
+
+
+def _sf_load(c, objects):
+    sf = _sf(c)
+    frames, warns = [], []
+    for o in objects:
+        name = o if isinstance(o, str) else o["name"]
+        try:
+            desc = getattr(sf, name).describe()
+            fields = [f["name"] for f in desc["fields"] if f["type"] not in ("address", "location", "base64")
+                      and not f.get("compoundFieldName") or f["name"] == "Name"][:80]
+            soql = f"SELECT {', '.join(dict.fromkeys(fields))} FROM {name} LIMIT {ROW_LIMIT}"
+            recs = sf.query_all(soql)["records"]
+            df = pd.DataFrame([{k: v for k, v in r.items() if k != "attributes"} for r in recs])
+            frames.append((name, df, "Salesforce", "object"))
+        except Exception as e:  # noqa: BLE001
+            warns.append(f"'{name}' skipped: {e}")
+    return frames, warns
+
+
+# ====================================================================== dispatch
+DB_TYPES = {"mysql", "postgresql", "mssql", "oracle", "rds_mysql", "sqlite", "sql_url"}
+FILE_TYPES = {"excel", "csv", "xml", "folder", "pdf", "parquet"}
+
+
+def list_objects(type_: str, c: dict, files: list) -> tuple[list[dict], dict]:
+    if type_ not in SOURCE_TYPES:
+        raise ValueError(f"Unknown source type '{type_}'")
+    missing = [f["label"] for f in SOURCE_TYPES[type_]["fields"] if f.get("required") and not str(c.get(f["key"]) or "").strip()]
+    if missing:
+        raise ValueError("Please fill in: " + ", ".join(missing))
+    if type_ in DB_TYPES:
+        return _db_objects(type_, c, files)
+    if type_ in FILE_TYPES or type_ in ("sharepoint", "web"):
+        if type_ == "sharepoint":
+            files = _sp_files(c)
+        if type_ == "web":
+            frames, _ = _web_frames(c)
+        else:
+            if not files:
+                raise ValueError("Upload at least one file.")
+            frames, warns = _file_frames(files)
+            if not frames:
+                raise ValueError("No tables could be read from the uploaded file(s). " + " ".join(warns))
+        return [{"name": n, "kind": k, "detail": f"{len(df):,} rows · {df.shape[1]} columns"} for n, df, _, k in frames], {}
+    if type_ == "tableau":
+        return _tableau_objects(c), {}
+    if type_ == "salesforce":
+        return _sf_objects(c), {}
+    raise ValueError(type_)
+
+
+def load(type_: str, c: dict, objects: list, files: list, limit: int | None = None) -> tuple[list, list]:
+    names = {o if isinstance(o, str) else o["name"] for o in objects}
+    if type_ in DB_TYPES:
+        return _db_load(type_, c, objects, files, limit)
+    if type_ in FILE_TYPES or type_ in ("sharepoint", "web"):
+        if type_ == "sharepoint":
+            files = _sp_files(c)
+        frames, warns = _web_frames(c) if type_ == "web" else _file_frames(files)
+        return [f for f in frames if f[0] in names], warns
+    if type_ == "tableau":
+        return _tableau_load(c, objects)
+    if type_ == "salesforce":
+        return _sf_load(c, objects)
+    raise ValueError(type_)
+
+
+# ====================================================================== rules ("teach the context")
+_SAFE_EXPR = re.compile(r"^[\w\s`.+\-*/()%<>=!&|,]+$")
+
+
+def apply_rules(frames: list, rules: dict) -> tuple[list, list]:
+    """Row filters and calculated fields are applied to the data; synonyms & directions are attached later."""
+    rules = rules or {}
+    out, warns = [], []
+    for name, df, group, kind in frames:
+        for f in rules.get("filters") or []:
+            if f.get("table") and f["table"] != name:
+                continue
+            col, op, val = f.get("column"), f.get("op", "="), f.get("value")
+            if col not in df.columns:
+                continue
+            s = df[col]
+            v = pd.to_numeric(pd.Series([val]), errors="coerce").iloc[0] if pd.api.types.is_numeric_dtype(s) else val
+            vals = [x.strip() for x in str(val).split(",")] if op in ("in", "not in") else None
+            try:
+                mask = {"=": s.astype(str) == str(val), "!=": s.astype(str) != str(val),
+                        ">": s > v, ">=": s >= v, "<": s < v, "<=": s <= v,
+                        "in": s.astype(str).isin(vals or []), "not in": ~s.astype(str).isin(vals or []),
+                        "contains": s.astype(str).str.contains(str(val), case=False, na=False)}[op]
+                before = len(df)
+                df = df[mask]
+                if before != len(df):
+                    warns.append(f"Rule on '{name}': kept rows where {col} {op} {val} ({before - len(df):,} excluded).")
+            except Exception as e:  # noqa: BLE001
+                warns.append(f"Filter rule on {col} skipped: {e}")
+        for cf in rules.get("calculated") or []:
+            if cf.get("table") and cf["table"] != name:
+                continue
+            expr, cname = (cf.get("expression") or "").strip(), (cf.get("name") or "").strip()
+            if not expr or not cname or not _SAFE_EXPR.match(expr):
+                continue
+            try:
+                df = df.copy()
+                df[cname] = df.eval(expr, engine="python")
+            except Exception:  # noqa: BLE001
+                pass  # the expression's columns aren't in this table
+        out.append((name, df, group, kind))
+    return out, warns

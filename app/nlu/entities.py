@@ -207,6 +207,8 @@ class TableIndex:
         for col, info in prof["columns"].items():
             for a, sc in column_aliases(col).items():
                 self.aliases.setdefault(a, []).append((col, sc))
+        for term, col in (getattr(table, "synonyms", None) or {}).items():   # business glossary from connection rules
+            self.aliases.setdefault(norm(term), []).append((col, 99))
         for a in self.aliases:
             self.aliases[a].sort(key=lambda t: -t[1])
         self.values: dict[str, tuple[str, object]] = {}
@@ -229,10 +231,11 @@ _index_cache: dict[int, TableIndex] = {}
 
 
 def get_index(table) -> TableIndex:
-    key = id(table)
-    if key not in _index_cache:
-        _index_cache[key] = TableIndex(table)
-    return _index_cache[key]
+    idx = table.__dict__.get("_ie_index")   # cached on the table object itself; a reloaded table gets a fresh index
+    if idx is None:
+        idx = TableIndex(table)
+        table.__dict__["_ie_index"] = idx
+    return idx
 
 
 def _ngrams(tokens, consumed, max_n=4):

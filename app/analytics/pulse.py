@@ -81,6 +81,8 @@ def make_metric(table, measure: str | None, agg: str | None = None, date_col: st
     good_dims = [d for d in prof["dimensions"] if 2 <= prof["columns"][d]["nunique"] <= 50]
     dims = list(dict.fromkeys([d for d in (dims or []) if d in table.df.columns] + good_dims))[:5]
     pol = -1 if measure and LOWER_BETTER.search(measure) else 1
+    if measure and measure in (getattr(table, "directions", None) or {}):
+        pol = table.directions[measure]       # set explicitly in the connection's rules
     mid = re.sub(r"[^a-z0-9]+", "-", f"{table.name}-{measure or 'count'}-{agg}".lower()).strip("-")
     return Metric(mid, name, table.name, measure, agg, dc, dims, pol)
 

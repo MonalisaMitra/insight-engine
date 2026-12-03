@@ -42,6 +42,7 @@ class IntentModel:
         self.pipe: Pipeline | None = None
         self.meta: dict = {}
         self._lock = threading.Lock()
+        self._train_lock = threading.Lock()
 
     # ------------------------------------------------------------ training
     def _feedback(self) -> tuple[list[str], list[str]]:
@@ -77,6 +78,12 @@ class IntentModel:
         return meta
 
     def load_or_train(self) -> dict:
+        with self._train_lock:
+            if self.pipe is not None:
+                return self.meta
+            return self._load_or_train()
+
+    def _load_or_train(self) -> dict:
         if os.path.exists(MODEL_PATH):
             try:
                 obj = joblib.load(MODEL_PATH)

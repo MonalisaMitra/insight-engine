@@ -11,3 +11,7 @@ services:
         value: 3.12.7
       - key: IE_LOAD_DEMO
         value: "1"
+      - key: IE_SECRET_KEY          # encrypts saved credentials; keep it stable
+        generateValue: true
+      # - key: DATABASE_URL         # a Postgres URL keeps connections/library/schedules across restarts
+      # - key: SMTP_HOST            # + SMTP_PORT, SMTP_USER, SMTP_PASSWORD, SMTP_FROM to e-mail schedules

@@ -4,9 +4,10 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Insight Engine</title>
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 16 16%22%3E%3Cpath d=%22M8 1l7 7-7 7-7-7z%22 fill=%22%23257de0%22/%3E%3C/svg%3E">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 16 16%22%3E%3Cpath d=%22M8 1l7 7-7 7-7-7z%22 fill=%22%236366f1%22/%3E%3C/svg%3E">
   <link rel="stylesheet" href="/static/style.css">
   <script src="/static/vendor/chart.umd.min.js"></script>
+  <script src="/static/vendor/html2canvas.min.js" defer></script>
 </head>
 <body>
 <header class="topbar">
@@ -14,22 +15,30 @@
   <nav class="views" id="viewNav">
     <button data-view="ask" class="active">Ask</button>
     <button data-view="metrics">Metrics</button>
+    <button data-view="library">Library</button>
+    <button data-view="schedules">Schedules</button>
+    <button data-view="connections">Connections</button>
   </nav>
-  <div class="model-badge" id="modelBadge" title="The language model runs locally: TF-IDF features + logistic regression trained from scratch. No external LLM.">Own NLU model · loading…</div>
+  <div class="top-right">
+    <button class="scope-pill-top" id="scopeBtn" type="button">All data · your access applied</button>
+    <div class="popover hidden" id="scopePop"></div>
+    <button class="icon-btn" id="themeBtn" type="button" title="Toggle dark mode" aria-label="Toggle dark mode">☾</button>
+    <button class="avatar" id="avatarBtn" type="button" title="Your profile">U</button>
+    <div class="popover hidden" id="avatarPop"></div>
+  </div>
 </header>
 
-<div class="layout">
-  <aside class="sidebar">
+<div class="layout" id="layout">
+  <aside class="sidebar" id="sidebar">
     <button class="btn primary full" id="newChat">＋ New chat</button>
     <div class="side-label">Chats <button class="linkbtn tiny" id="clearChats" title="Delete all chats">Clear</button></div>
     <div id="chatList" class="chat-list"></div>
-
-    <div class="side-label">Data <button class="linkbtn tiny" id="openConnect">＋ Connect</button></div>
+    <div class="side-label">Tables in scope <button class="linkbtn tiny" data-goto="connections">Manage</button></div>
     <div id="sources" class="sources"></div>
     <label class="auto-scope"><input type="radio" name="scope" value="" checked> Auto-detect table</label>
   </aside>
 
-  <!-- ASK VIEW -->
+  <!-- ASK -->
   <main class="main" id="askView">
     <div id="thread" class="thread"></div>
     <form class="composer" id="composer">
@@ -39,14 +48,11 @@
     </form>
   </main>
 
-  <!-- METRICS VIEW (Pulse-style) -->
+  <!-- METRICS -->
   <main class="main hidden" id="metricsView">
-    <div class="metrics-wrap">
-      <div class="metrics-toolbar">
-        <div>
-          <h1>Metrics</h1>
-          <div class="hint">Every measure with a date becomes a metric. Each one is compared with an earlier period and explained automatically.</div>
-        </div>
+    <div class="page">
+      <div class="page-head">
+        <div><h1>Metrics</h1><div class="sub">Every measure with a date becomes a metric. Each one is compared with an earlier period and explained automatically.</div></div>
         <div class="controls">
           <label>Time grain
             <select id="grainSel"><option value="">Auto</option><option value="D">Day</option><option value="W">Week</option>
@@ -56,114 +62,85 @@
         </div>
       </div>
       <div id="metricGrid" class="metric-grid"></div>
-      <div id="metricDetail" class="metric-detail hidden"></div>
+      <div id="metricDetail" class="hidden"></div>
+    </div>
+  </main>
+
+  <!-- LIBRARY -->
+  <main class="main hidden" id="libraryView">
+    <div class="page">
+      <div class="page-head"><div><h1>Library</h1><div class="sub">Answers you saved. Refresh any of them to re-run the question on the latest data.</div></div></div>
+      <div id="libraryList" class="lib-grid"></div>
+      <div id="libraryDetail" class="hidden"></div>
+    </div>
+  </main>
+
+  <!-- SCHEDULES -->
+  <main class="main hidden" id="schedulesView">
+    <div class="page">
+      <div class="page-head"><div><h1>Schedules</h1><div class="sub" id="schedSub">Questions that re-run automatically and send their answer.</div></div></div>
+      <div id="scheduleList"></div>
+      <div id="scheduleDetail" class="hidden"></div>
+    </div>
+  </main>
+
+  <!-- CONNECTIONS: history -->
+  <main class="main hidden" id="connectionsView">
+    <div class="page wide">
+      <div class="page-head">
+        <div><h1>Connection History</h1><div class="sub" id="connSub">Every data source you've connected. Switch on <b>Use for chat</b> for the ones questions should run on.</div></div>
+        <div class="head-actions" id="connActions">
+          <div class="dropdown">
+            <button class="btn primary" id="addConnBtn" type="button">Add connection ▾</button>
+            <div class="menu hidden" id="addConnMenu">
+              <button type="button" data-add="single">Single Database</button>
+              <button type="button" data-add="multi">Multiple Database</button>
+            </div>
+          </div>
+        </div>
+        <div class="head-actions hidden" id="multiActions">
+          <button class="btn" type="button" id="multiCancel">Cancel</button>
+          <button class="btn primary" type="button" id="multiContinue">Continue</button>
+        </div>
+      </div>
+      <div class="filters-row">
+        <div class="search"><span>⌕</span><input id="connSearch" placeholder="Search connections"></div>
+        <select id="connType"><option value="">All source types</option></select>
+        <span class="muted">Created between</span><input type="date" id="connFrom"><span class="muted">and</span><input type="date" id="connTo">
+      </div>
+      <div class="table-card"><table class="conn-table" id="connTable"></table></div>
+    </div>
+  </main>
+
+  <!-- CONNECTIONS: wizard -->
+  <main class="main hidden" id="wizardView">
+    <div class="page wide">
+      <button class="back-link" type="button" data-goto="connections">‹ Connection history</button>
+      <h1 class="wiz-title" id="wizTitle">Data Connection Wizard</h1>
+      <div class="sub">Connect a source, keep only the tables that matter, and add the business rules Insight Engine should follow — a tighter scope means faster, sharper answers.</div>
+      <ol class="stepper" id="stepper">
+        <li data-step="1"><span class="dot">1</span><b>Connect</b><small>Source &amp; credentials</small></li>
+        <li data-step="2"><span class="dot">2</span><b>Select objects</b><small>Narrow the scope</small></li>
+        <li data-step="3"><span class="dot">3</span><b>Rules</b><small>Teach the context</small></li>
+        <li data-step="4"><span class="dot">4</span><b>Review &amp; save</b><small>Confirm and go live</small></li>
+      </ol>
+      <div class="wiz-card">
+        <div class="wiz-body" id="wizBody"></div>
+        <div class="wiz-foot">
+          <div class="wiz-status" id="wizStatus"></div>
+          <button class="btn" type="button" id="wizBack">Cancel</button>
+          <button class="btn primary" type="button" id="wizNext">Test &amp; continue</button>
+        </div>
+      </div>
     </div>
   </main>
 </div>
 
-<!-- connect modal -->
-<div class="modal-bg hidden" id="modal">
-  <div class="modal">
-    <div class="modal-head">
-      <h2>Connect data</h2>
-      <button class="icon" id="closeModal" aria-label="Close">✕</button>
-    </div>
-    <div class="tabs" id="tabs">
-      <button data-tab="sql" class="active">Database</button>
-      <button data-tab="file">File upload</button>
-      <button data-tab="url">Web / API</button>
-      <button data-tab="tableau">Tableau Cloud</button>
-    </div>
+<!-- generic modal -->
+<div class="modal-bg hidden" id="modal"><div class="modal" id="modalBox"></div></div>
+<div class="toast hidden" id="toast"></div>
 
-    <form class="tab-body" data-body="sql">
-      <div class="segmented" id="dbMode">
-        <button type="button" data-mode="single" class="active">Single database</button>
-        <button type="button" data-mode="multi">Multiple databases</button>
-      </div>
-
-      <div class="mode-single">
-        <label>Connection URL
-          <input name="url" placeholder="postgresql+psycopg2://user:pass@host:5432/sales">
-        </label>
-        <div class="hint">Works with any SQLAlchemy URL: PostgreSQL, MySQL, SQL Server, SQLite, Snowflake, BigQuery, Redshift, Oracle.</div>
-        <div class="row">
-          <label>Schema (optional)<input name="db_schema" placeholder="public"></label>
-          <label>Only these tables (optional)<input name="tables" placeholder="orders, customers"></label>
-        </div>
-        <label>Or a custom SQL query (optional)<textarea name="query" rows="3" placeholder="SELECT * FROM sales WHERE year >= 2023"></textarea></label>
-      </div>
-
-      <div class="mode-multi hidden">
-        <label>Connection URLs, one per line
-          <textarea name="urls" rows="4" placeholder="postgresql+psycopg2://user:pass@host/sales_india&#10;postgresql+psycopg2://user:pass@host/sales_us&#10;mysql+pymysql://user:pass@host2/crm"></textarea>
-        </label>
-        <div class="or">or find every database on one server</div>
-        <div class="row align-end">
-          <label>Server URL<input name="server_url" placeholder="postgresql+psycopg2://user:pass@host:5432/postgres"></label>
-          <button type="button" class="btn" id="discoverBtn">Find databases</button>
-        </div>
-        <div id="dbList" class="db-list"></div>
-        <label class="check"><input type="checkbox" name="combine" checked> <span>Combine tables that have the same name and columns across databases (adds a <code>source_database</code> column, so you can compare databases)</span></label>
-      </div>
-
-      <label>Display name (optional)<input name="name" placeholder="Sales warehouse"></label>
-      <button class="btn primary">Connect</button>
-    </form>
-
-    <form class="tab-body hidden" data-body="file">
-      <label class="drop" id="drop">
-        <input type="file" name="files" multiple accept=".csv,.tsv,.txt,.xlsx,.xls,.xlsm,.json,.parquet">
-        <span>Drop files here or click to browse<br><small>CSV · Excel (all sheets) · JSON · Parquet</small></span>
-      </label>
-      <button class="btn primary">Upload &amp; connect</button>
-    </form>
-
-    <form class="tab-body hidden" data-body="url">
-      <label>URL<input name="url" required placeholder="https://docs.google.com/spreadsheets/d/…/export?format=csv"></label>
-      <div class="hint">A CSV link (e.g. a published Google Sheet) or a JSON REST endpoint.</div>
-      <label>Display name (optional)<input name="name"></label>
-      <label>Auth header (optional)<input name="auth" placeholder="Bearer eyJ…"></label>
-      <button class="btn primary">Connect</button>
-    </form>
-
-    <form class="tab-body hidden" data-body="tableau">
-      <label>Server URL<input name="server_url" required placeholder="https://prod-apnortheast-a.online.tableau.com"></label>
-      <div class="row">
-        <label>Site (content URL)<input name="site" placeholder="mycompany"></label>
-        <label>Max views<input name="max_views" type="number" value="25" min="1" max="200"></label>
-      </div>
-      <div class="row">
-        <label>PAT name<input name="token_name" required></label>
-        <label>PAT secret<input name="token_secret" type="password" autocomplete="off" required></label>
-      </div>
-      <div class="row">
-        <label>Project (optional)<input name="project"></label>
-        <label>Workbook contains (optional)<input name="workbook"></label>
-      </div>
-      <label class="check"><input type="checkbox" name="include_datasources" checked> Also query published data sources (VizQL Data Service)</label>
-      <div class="hint">Each view's underlying data becomes a table, grouped by workbook, so you can ask “summarize the Sales Overview dashboard”. The token stays in server memory only.</div>
-      <button class="btn primary">Sign in &amp; load</button>
-    </form>
-    <div class="modal-status" id="modalStatus"></div>
-  </div>
-</div>
-
-<template id="answerTpl">
-  <article class="answer">
-    <div class="headline"></div>
-    <div class="notes"></div>
-    <div class="filters"></div>
-    <div class="kpis"></div>
-    <div class="charts"></div>
-    <section class="pulse"></section>
-    <details class="details"><summary>Analysis details</summary><ul class="insights"></ul></details>
-    <details class="datatable"><summary>Show data</summary><div class="tablewrap"></div></details>
-    <footer class="interp"></footer>
-    <div class="followups-label">Ask a follow-up</div>
-    <div class="chips followups"></div>
-  </article>
-</template>
-
+<script src="/static/render.js"></script>
 <script src="/static/app.js"></script>
 </body>
 </html>

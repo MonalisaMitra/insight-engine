@@ -9,13 +9,16 @@ SQLAlchemy>=2.0
 rapidfuzz>=3.6
 httpx>=0.27
 openpyxl>=3.1
+cryptography>=42
+# --- source connectors (Data Connection Wizard) ---
+pymysql>=1.1            # MySQL, AWS RDS MySQL
+psycopg2-binary>=2.9    # PostgreSQL (also Redshift)
+pymssql>=2.3            # Microsoft SQL Server
+oracledb>=2.0           # Oracle (thin mode, no client install)
 tableauserverclient>=0.30
+simple-salesforce>=1.12
+lxml>=5.0               # XML files
+pdfplumber>=0.11        # tables inside PDFs
+pyarrow>=15             # Parquet files
 
-# --- optional database drivers: uncomment what you use ---
-# psycopg2-binary        # PostgreSQL / Redshift
-# pymysql                # MySQL / MariaDB
-# pyodbc                 # SQL Server
-# snowflake-sqlalchemy   # Snowflake
-# sqlalchemy-bigquery    # BigQuery
-# oracledb               # Oracle
-# pyarrow                # Parquet uploads
+# optional: snowflake-sqlalchemy, sqlalchemy-bigquery (use the "Other (connection URL)" tile)
