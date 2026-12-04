@@ -32,6 +32,27 @@ def _port(p):
     return {"key": "port", "label": "Port", "default": str(p), "half": True}
 
 
+SF_FIELDS = [
+    {"key": "auth_mode", "label": "Sign-in method", "default": "Username + password + token",
+     "options": ["Username + password + token", "OAuth client credentials", "JWT bearer (certificate)", "Session ID / access token", "Use server .env settings"]},
+    {"key": "domain", "label": "Login domain", "default": "login", "placeholder": "login · test · acme.my · https://acme.my.salesforce.com",
+     "when": {"auth_mode": ["Username + password + token", "OAuth client credentials", "JWT bearer (certificate)"]}},
+    {"key": "username", "label": "Username", "placeholder": "you@company.com", "half": True,
+     "when": {"auth_mode": ["Username + password + token", "JWT bearer (certificate)"]}},
+    {"key": "password", "label": "Password", "type": "password", "secret": True, "half": True, "when": {"auth_mode": ["Username + password + token"]}},
+    {"key": "security_token", "label": "Security token", "type": "password", "secret": True, "placeholder": "blank if your IP is trusted",
+     "when": {"auth_mode": ["Username + password + token"]}},
+    {"key": "consumer_key", "label": "Consumer key (Connected App)", "half": True,
+     "when": {"auth_mode": ["OAuth client credentials", "JWT bearer (certificate)"]}},
+    {"key": "consumer_secret", "label": "Consumer secret", "type": "password", "secret": True, "half": True, "when": {"auth_mode": ["OAuth client credentials"]}},
+    {"key": "private_key", "label": "Private key (PEM)", "type": "textarea", "secret": True, "placeholder": "-----BEGIN PRIVATE KEY-----",
+     "when": {"auth_mode": ["JWT bearer (certificate)"]}},
+    {"key": "instance_url", "label": "Instance URL", "placeholder": "https://acme.my.salesforce.com", "when": {"auth_mode": ["Session ID / access token"]}},
+    {"key": "access_token", "label": "Session ID / access token", "type": "password", "secret": True, "when": {"auth_mode": ["Session ID / access token"]}},
+    {"key": "column_names", "label": "Column names", "default": "Field labels", "options": ["Field labels", "API names"], "advanced": True},
+    {"key": "api_version", "label": "API version (blank = newest)", "placeholder": "62.0", "advanced": True},
+]
+
 SOURCE_TYPES: dict[str, dict] = {
     # ---------------------------------------------------------------- databases
     "mysql": {"label": "MySQL", "group": "databases", "icon": "mysql",
@@ -80,19 +101,15 @@ SOURCE_TYPES: dict[str, dict] = {
                            {"key": "token_name", "label": "PAT name", "required": True, "half": True},
                            {"key": "token_secret", "label": "PAT secret", "type": "password", "secret": True, "required": True, "half": True}],
                 "hint": "Views (worksheets & dashboards) and published data sources appear as objects in the next step."},
-    "salesforce": {"label": "Salesforce", "group": "mcp", "icon": "salesforce",
-                   "fields": [{"key": "username", "label": "Username", "placeholder": "you@company.com", "half": True},
-                              {"key": "password", "label": "Password", "type": "password", "secret": True, "half": True},
-                              {"key": "security_token", "label": "Security token", "type": "password", "secret": True, "half": True},
-                              {"key": "domain", "label": "Domain", "default": "login", "options": ["login", "test"], "half": True},
-                              {"key": "instance_url", "label": "…or Instance URL", "placeholder": "https://mycompany.my.salesforce.com", "advanced": True},
-                              {"key": "access_token", "label": "…with Access token", "type": "password", "secret": True, "advanced": True}],
-                   "hint": "Sign in with username + password + security token, or paste an instance URL and OAuth access token."},
+    "salesforce": {"label": "Salesforce", "group": "mcp", "icon": "salesforce", "fields": SF_FIELDS,
+                   "hint": "Works with any org: every queryable standard and custom object is discovered automatically, "
+                           "lookups become readable names, and columns use your org's field labels."},
 }
 
 
 from . import store as _store  # noqa: E402
-from .extra_sources import EXTRA_TYPES, FAMILY  # noqa: E402
+from .extra_sources import EXTRA_TYPES, FAMILY, finalize_types  # noqa: E402
+finalize_types()
 
 _BADGES = {"mysql": ("My", "#00758f"), "postgresql": ("Pg", "#336791"), "mssql": ("MS", "#cc2927"), "oracle": ("Or", "#c74634"),
            "rds_mysql": ("RDS", "#ff9900"), "sqlite": ("SQ", "#0f80cc"), "sql_url": ("DB", "#6b7280"), "excel": ("XLS", "#1d6f42"),
@@ -437,38 +454,14 @@ COMMON_SF = ["Account", "Opportunity", "Lead", "Contact", "Case", "Campaign", "O
 SF_SKIP = re.compile(r"(History|Share|Feed|ChangeEvent|Tag|__mdt|__e|__x|Event$|Stream|Snapshot)$")
 
 
-def _sf(c):
-    from simple_salesforce import Salesforce
-    if c.get("instance_url") and c.get("access_token"):
-        return Salesforce(instance_url=c["instance_url"], session_id=c["access_token"])
-    return Salesforce(username=c["username"], password=c["password"], security_token=c.get("security_token") or "",
-                      domain=c.get("domain") or "login")
-
-
 def _sf_objects(c):
-    sf = _sf(c)
-    objs = [o for o in sf.describe()["sobjects"] if o.get("queryable") and not SF_SKIP.search(o["name"])
-            and (o.get("layoutable") or o["name"] in COMMON_SF)]
-    objs.sort(key=lambda o: (COMMON_SF.index(o["name"]) if o["name"] in COMMON_SF else 99, not o.get("custom"), o["label"]))
-    return [{"name": o["name"], "kind": "custom object" if o.get("custom") else "object", "detail": o["label"]} for o in objs]
+    from . import salesforce
+    return salesforce.list_objects(c)[0]
 
 
-def _sf_load(c, objects):
-    sf = _sf(c)
-    frames, warns = [], []
-    for o in objects:
-        name = o if isinstance(o, str) else o["name"]
-        try:
-            desc = getattr(sf, name).describe()
-            fields = [f["name"] for f in desc["fields"] if f["type"] not in ("address", "location", "base64")
-                      and not f.get("compoundFieldName") or f["name"] == "Name"][:80]
-            soql = f"SELECT {', '.join(dict.fromkeys(fields))} FROM {name} LIMIT {ROW_LIMIT}"
-            recs = sf.query_all(soql)["records"]
-            df = pd.DataFrame([{k: v for k, v in r.items() if k != "attributes"} for r in recs])
-            frames.append((name, df, "Salesforce", "object"))
-        except Exception as e:  # noqa: BLE001
-            warns.append(f"'{name}' skipped: {e}")
-    return frames, warns
+def _sf_load(c, objects, limit=None):
+    from . import salesforce
+    return salesforce.load(c, objects, limit)
 
 
 # ====================================================================== dispatch
@@ -480,7 +473,10 @@ FILE_TYPES = {"excel", "csv", "xml", "folder", "pdf", "parquet"}
 def list_objects(type_: str, c: dict, files: list) -> tuple[list[dict], dict]:
     if type_ not in SOURCE_TYPES:
         raise ValueError(f"Unknown source type '{type_}'")
-    missing = [f["label"] for f in SOURCE_TYPES[type_]["fields"] if f.get("required") and not str(c.get(f["key"]) or "").strip()]
+    def shown(f):
+        w = f.get("when") or {}
+        return all((c.get(k) or next((x.get("default") for x in SOURCE_TYPES[type_]["fields"] if x["key"] == k), None)) in v for k, v in w.items())
+    missing = [f["label"] for f in SOURCE_TYPES[type_]["fields"] if f.get("required") and shown(f) and not str(c.get(f["key"]) or "").strip()]
     if missing:
         raise ValueError("Please fill in: " + ", ".join(missing))
     if type_ in DB_TYPES:
@@ -502,7 +498,8 @@ def list_objects(type_: str, c: dict, files: list) -> tuple[list[dict], dict]:
     if type_ == "tableau":
         return _tableau_objects(c), {}
     if type_ == "salesforce":
-        return _sf_objects(c), {}
+        from . import salesforce
+        return salesforce.list_objects(c)
     raise ValueError(type_)
 
 
@@ -520,7 +517,7 @@ def load(type_: str, c: dict, objects: list, files: list, limit: int | None = No
     if type_ == "tableau":
         return _tableau_load(c, objects)
     if type_ == "salesforce":
-        return _sf_load(c, objects)
+        return _sf_load(c, objects, limit)
     raise ValueError(type_)
 
 

@@ -73,8 +73,10 @@ class Catalog:
                 while key in self.tables:
                     key = f"{base} ({i})"
                     i += 1
+                auto_syn = dict(df.attrs.get("ie_synonyms") or {})
                 df = clean_dataframe(df)
-                syn = {str(r["term"]).strip().lower(): r["column"] for r in rules.get("synonyms") or []
+                syn = {k: v for k, v in auto_syn.items() if v in df.columns}
+                syn |= {str(r["term"]).strip().lower(): r["column"] for r in rules.get("synonyms") or []
                        if r.get("term") and r.get("column") in df.columns and (not r.get("table") or r["table"] == tname)}
                 dirs = {r["column"]: (-1 if r.get("direction") == "lower" else 1) for r in rules.get("directions") or []
                         if r.get("column") in df.columns}

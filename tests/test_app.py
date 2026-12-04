@@ -252,26 +252,21 @@ def test_tableau_mocked(client, monkeypatch):
 
 
 def test_salesforce_mocked(client, monkeypatch):
-    import simple_salesforce
-
-    class Obj:
-        def describe(self):
-            return {"fields": [{"name": n, "type": t} for n, t in [("Id", "id"), ("StageName", "picklist"), ("Amount", "currency"), ("CloseDate", "date")]]}
-
-    class SF:
-        def __init__(self, **kw):
-            self.Opportunity = Obj()
-        def describe(self):
-            return {"sobjects": [{"name": "Opportunity", "label": "Opportunity", "queryable": True, "layoutable": True, "custom": False},
-                                 {"name": "AccountHistory", "label": "Account History", "queryable": True, "layoutable": False}]}
-        def query_all(self, soql):
-            assert soql.startswith("SELECT Id, StageName, Amount, CloseDate FROM Opportunity")
-            return {"records": [{"attributes": {}, "Id": f"006{i}", "StageName": s, "Amount": a, "CloseDate": f"2025-0{1 + i % 9}-15"}
-                                for i, (s, a) in enumerate([("Closed Won", 500), ("Prospecting", 200), ("Closed Won", 700)] * 5)]}
-    monkeypatch.setattr(simple_salesforce, "Salesforce", SF)
-    conn, objs = wizard(client, "salesforce", "Salesforce — DB", config={"username": "u", "password": "p", "security_token": "t"})
-    assert [o["name"] for o in objs] == ["Opportunity"]
-    assert "Closed Won" in ask(client, "amount by stage name", sid="sf", table="Opportunity")["headline"]
+    from tests.fake_salesforce import install
+    install(monkeypatch)
+    conn, objs = wizard(client, "salesforce", "Salesforce — Acme", config={"username": "u", "password": "p", "security_token": "t"})
+    names = [o["name"] for o in objs]
+    assert names[:2] == ["Opportunity", "Account"] and "Shipment__c" in names and "AccountHistory" not in names
+    assert "Opportunity" in conn["tables"][0] or any("Opportunity" in t for t in conn["tables"])
+    t = next(t for t in conn["tables"] if "Opportunity" in t)
+    from tests.fake_salesforce import DATA
+    totals = {}
+    for o in DATA["Opportunity"]:
+        totals[o["StageName"]] = totals.get(o["StageName"], 0) + o["Amount"]
+    r = ask(client, "amount by stage", sid="sf", table=t)
+    assert max(totals, key=totals.get) in r["headline"] and "Amount" in r["headline"]
+    r = ask(client, "total amount by account name", sid="sf", table=t)       # lookup expanded to the account's name
+    assert "Globex" in r["headline"] or "Initech" in r["headline"]
 
 
 # ---------------------------------------------------------------- answer actions

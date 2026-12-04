@@ -59,12 +59,12 @@ SA_JSON = F("service_account_json", "Service account key (JSON)", type="textarea
             placeholder='{"type": "service_account", "project_id": "...", ...}')
 GRAPH = [F("tenant_id", "Tenant ID", required=True, half=True), F("client_id", "Client (app) ID", required=True, half=True),
          F("client_secret", "Client secret", type="password", secret=True, required=True)]
-SF_AUTH = [F("username", "Username", placeholder="you@company.com", half=True),
-           F("password", "Password", type="password", secret=True, half=True),
-           F("security_token", "Security token", type="password", secret=True, half=True),
-           F("domain", "Domain", default="login", options=["login", "test"], half=True),
-           F("instance_url", "…or Instance URL", placeholder="https://mycompany.my.salesforce.com", advanced=True),
-           F("access_token", "…with Access token", type="password", secret=True, advanced=True)]
+def _sf_fields():
+    from .sources import SF_FIELDS
+    return [f for f in SF_FIELDS if f["key"] != "column_names"]
+
+
+SF_AUTH = []  # filled by finalize_types() (avoids a circular import)
 
 
 def T(label, group, badge, color, fields, family, **kw):
@@ -752,11 +752,8 @@ def storage_load(type_, c, objects, files, limit=None):
 
 # ============================================================================ REST / GraphQL apps
 def _sf_session(c):
-    from simple_salesforce import Salesforce
-    if c.get("instance_url") and c.get("access_token"):
-        sf = Salesforce(instance_url=c["instance_url"], session_id=c["access_token"])
-    else:
-        sf = Salesforce(username=c["username"], password=c["password"], security_token=c.get("security_token") or "", domain=c.get("domain") or "login")
+    from .salesforce import connect
+    sf = connect({k: v for k, v in c.items() if k != "api_version"})
     return f"https://{sf.sf_instance}", {"Authorization": f"Bearer {sf.session_id}", "Content-Type": "application/json"}
 
 
@@ -1064,11 +1061,11 @@ FAMILY = {
 
 def finalize_types():
     """Alias entries ("deprecated" duplicates) inherit fields from their implementation."""
+    for k in ("sf_data_cloud", "tableau_semantics"):
+        EXTRA_TYPES[k]["fields"] = _sf_fields() + [f for f in EXTRA_TYPES[k]["fields"] if f["key"] == "api_version"]
     for k, v in EXTRA_TYPES.items():
         if v.get("fields") is None:
             base = EXTRA_TYPES[v["impl"]]
             v["fields"] = base["fields"]
             v.setdefault("hint", base.get("hint"))
 
-
-finalize_types()

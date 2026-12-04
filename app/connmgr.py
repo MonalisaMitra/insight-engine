@@ -115,8 +115,32 @@ def seed_demo():
                            "use_for_chat": True, "created_by": "system"})
 
 
+def seed_salesforce_from_env():
+    """If SF_* settings exist in the environment/.env, register (once) a Salesforce connection that signs in with them.
+    Secrets stay in the environment — the saved connection only says 'use server .env settings'."""
+    from . import salesforce
+    if not salesforce.env_configured() or os.environ.get("SF_AUTO_CONNECT", "1") == "0":
+        return None
+    if any(c["created_by"] == "env:salesforce" for c in store.list_connections()):
+        return None
+    try:
+        cfg = {"auth_mode": "Use server .env settings"}
+        objs, info = salesforce.list_objects(cfg)
+        names = salesforce.default_objects(cfg)
+        by = {o["name"]: o for o in objs}
+        conn = store.save_connection({"name": f"Salesforce — {info.get('org_name') or info['instance']}", "type": "salesforce", "config": cfg,
+                                      "objects": [{k: by[n][k] for k in ("name", "kind", "detail")} for n in names],
+                                      "rules": {}, "use_for_chat": True, "created_by": "env:salesforce"})
+        log.info("Salesforce auto-connected from .env: %s (%d objects)", conn["name"], len(names))
+        return conn
+    except Exception as e:  # noqa: BLE001
+        log.warning("Salesforce auto-connect from .env failed: %s", e)
+        return None
+
+
 def load_all_background():
     def run():
+        seed_salesforce_from_env()
         conns = store.list_connections(with_config=True)
         for c in sorted(conns, key=lambda c: c["kind"] == "multi"):   # members before multi connections
             if c["id"] not in catalog.sources:

@@ -16,7 +16,8 @@ psycopg2-binary>=2.9    # PostgreSQL (also Redshift)
 pymssql>=2.3            # Microsoft SQL Server
 oracledb>=2.0           # Oracle (thin mode, no client install)
 tableauserverclient>=0.30
-simple-salesforce>=1.12
+simple-salesforce>=1.12.5
+python-dotenv
 lxml>=5.0               # XML files
 pdfplumber>=0.11        # tables inside PDFs
 pyarrow>=15             # Parquet files

@@ -85,3 +85,15 @@ Mirrors Tableau's *Connect to Data* list. Wizard tabs: **Databases · File Uploa
 | HTTP / Flight | Presto, Starburst (Trino), Dremio (Arrow Flight) |
 | Cloud storage | Amazon S3, Azure Data Lake Gen2, Box, Dropbox, Google Drive, OneDrive & SharePoint Online, SharePoint Lists |
 | Apps & APIs | Tableau, Tableau Semantics, Salesforce, Salesforce Data Cloud, Looker, dbt Semantic Layer, Marketing Cloud Intelligence, Google Analytics 4, Esri, OData, REST API, Palantir Foundry |
+
+## Salesforce (any org, no code changes)
+
+Built on `simple-salesforce`, `python-dotenv` and `pandas` (`app/salesforce.py`).
+
+* **Sign-in methods:** username + password + security token · OAuth client credentials (Connected App) · JWT bearer (certificate) · session ID / access token · "Use server .env settings".
+* **Login domain** accepts `login`, `test`, `acme.my` or a full My Domain URL.
+* **Discovery:** every queryable standard and custom object (`__c`) with record counts; nothing is hard-coded per org.
+* **Columns** use the org's field labels; lookups become names (`AccountId` → *Account Name*); API names are added as synonyms.
+* **Volume:** REST paging, switching to Bulk API 2.0 above `SF_BULK_THRESHOLD` records. Uses the newest API version the org supports.
+* **.env:** copy `.env.example` to `.env` (or set the keys on Render). The app connects at start-up and loads `SF_OBJECTS` (default: common objects that hold data). Secrets stay in the environment and are never saved to the database.
+* **CLI:** `python -m app.salesforce check | objects | export Account Opportunity --out exports --format csv`

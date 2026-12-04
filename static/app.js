@@ -768,8 +768,8 @@ async function renderForm() {
     ${upload ? `<label class="drop" id="drop"><input type="file" ${upload === "folder" ? "webkitdirectory directory multiple" : `multiple accept="${upload.join(",")}"`}>
         <span>${W.files.length ? W.files.map(esc).join("<br>") : `${upload === "folder" ? "Choose a folder" : "Drop files here or click to browse"}${ty.upload_optional ? " (optional)" : ""}<br><small>${upload === "folder" ? "CSV, Excel, JSON, XML, Parquet and PDF files inside it" : upload.join(" · ")}</small>`}</span></label>
         ${W.editId && !W.files.length ? `<div class="hint">Leave empty to keep the files already uploaded.</div>` : ""}` : ""}
-    <div class="form-grid">${ty.fields.filter((f) => !f.advanced).map(fieldHtml).join("")}</div>
-    ${ty.fields.some((f) => f.advanced) ? `<details class="adv"><summary>Advanced</summary><div class="form-grid">${ty.fields.filter((f) => f.advanced).map(fieldHtml).join("")}</div></details>` : ""}
+    <div class="form-grid">${ty.fields.filter((f) => !f.advanced && fieldShown(f)).map(fieldHtml).join("")}</div>
+    ${ty.fields.some((f) => f.advanced) ? `<details class="adv"><summary>Advanced</summary><div class="form-grid">${ty.fields.filter((f) => f.advanced && fieldShown(f)).map(fieldHtml).join("")}</div></details>` : ""}
     ${ty.hint ? `<div class="hint">${esc(ty.hint)}</div>` : ""}
     ${["mysql", "postgresql", "mssql", "rds_mysql"].includes(W.type) ? `<button type="button" class="linkbtn" id="discoverBtn">List databases on this server</button><div id="dbList" class="db-list"></div>` : ""}`;
   $("#connName").oninput = (e) => { W.name = e.target.value; W.nameTouched = true; };
@@ -782,8 +782,10 @@ async function renderForm() {
       renderForm();
     }
   };
-  $$("[data-key]", box).forEach((inp) => (inp.oninput = inp.onchange = () => {
+  const drivers = new Set(ty.fields.flatMap((f) => Object.keys(f.when || {})));
+  $$("[data-key]", box).forEach((inp) => (inp.oninput = inp.onchange = (ev) => {
     W.config[inp.dataset.key] = inp.type === "checkbox" ? inp.checked : inp.value;
+    if (ev.type === "change" && drivers.has(inp.dataset.key)) renderForm();
   }));
   // field defaults (e.g. port) count as entered values
   ty.fields.forEach((f) => { if (f.default !== undefined && W.config[f.key] === undefined) W.config[f.key] = f.default; });
@@ -816,6 +818,10 @@ async function renderForm() {
       }));
     } catch (e) { list.textContent = e.message; }
   };
+}
+function fieldShown(f) {
+  const ty = typeById(W.type);
+  return Object.entries(f.when || {}).every(([k, vals]) => vals.includes(W.config[k] ?? (ty.fields.find((x) => x.key === k) || {}).default));
 }
 function fieldHtml(f) {
   const v = W.config[f.key] ?? f.default ?? "";
