@@ -95,12 +95,14 @@ SOURCE_TYPES: dict[str, dict] = {
                        {"key": "auth", "label": "Authorization header (optional)", "type": "password", "secret": True}]},
     # ---------------------------------------------------------------- MCP / apps
     "tableau": {"label": "Tableau", "group": "mcp", "icon": "tableau",
-                "fields": [{"key": "server_url", "label": "Server URL", "placeholder": "https://prod-apnortheast-a.online.tableau.com", "required": True},
-                           {"key": "site", "label": "Site (content URL)", "placeholder": "mycompany", "half": True},
+                "fields": [{"key": "server_url", "label": "Server URL (or paste any URL from your Tableau site)", "placeholder": "https://prod-apsoutheast-b.online.tableau.com/#/site/mycompany/home", "required": True},
+                           {"key": "site", "label": "Site content URL (no spaces)", "placeholder": "mycompany", "half": True},
                            {"key": "project", "label": "Project (optional)", "half": True},
                            {"key": "token_name", "label": "PAT name", "required": True, "half": True},
                            {"key": "token_secret", "label": "PAT secret", "type": "password", "secret": True, "required": True, "half": True}],
-                "hint": "Views (worksheets & dashboards) and published data sources appear as objects in the next step."},
+                "hint": "Site content URL is the part after /site/ in your browser's address bar (not the display name). "
+                        "Use a dedicated PAT for Insight Engine — a PAT signed in elsewhere at the same time gets logged out. "
+                        "Views (worksheets & dashboards) and published data sources appear as objects in the next step."},
     "salesforce": {"label": "Salesforce", "group": "mcp", "icon": "salesforce", "fields": SF_FIELDS,
                    "hint": "Works with any org: every queryable standard and custom object is discovered automatically, "
                            "lookups become readable names, and columns use your org's field labels."},
@@ -393,12 +395,47 @@ def _web_frames(c):
 
 
 # ====================================================================== Tableau
+def _tableau_target(c):
+    """Accepts the server URL or any URL copied from the browser (…/#/site/<content-url>/…) and returns (server, site)."""
+    from urllib.parse import urlparse
+    raw = (c.get("server_url") or "").strip()
+    if "://" not in raw:
+        raw = "https://" + raw
+    u = urlparse(raw)
+    server = f"{u.scheme}://{u.netloc}"
+    m = re.search(r"/site/([^/?#]+)", raw)
+    site = (c.get("site") or "").strip() or (m.group(1) if m else "")
+    if m and c.get("site") and c["site"].strip() != m.group(1):
+        site = m.group(1)      # the URL is authoritative
+    if re.search(r"\s", site):
+        raise ValueError(f"Site '{site}' looks like the site's display name. Use its content URL (no spaces): the part after "
+                         f"'/site/' in your browser's address bar, e.g. {server}/#/site/<content-url>/home — or paste that whole URL into Server URL.")
+    return server, site
+
+
+def _tableau_sign_in(c):
+    import tableauserverclient as TSC
+    from tableauserverclient.server.endpoint.exceptions import FailedSignInError
+    server_url, site = _tableau_target(c)
+    server = TSC.Server(server_url, use_server_version=True)
+    auth = TSC.PersonalAccessTokenAuth((c.get("token_name") or "").strip(), (c.get("token_secret") or "").strip(), site_id=site)
+    try:
+        server.auth.sign_in(auth)
+    except FailedSignInError as e:
+        raise ValueError(f"Tableau rejected the sign-in ({e.code}: {e.detail or e.summary}). Check: "
+                         f"1) Site = content URL '{site or '(default site)'}' (from the browser address bar after /site/, not the display name); "
+                         "2) PAT name exactly as shown in My Account Settings (case-sensitive); "
+                         "3) the PAT secret is current — a PAT is revoked after 15 days unused, expires, and is invalidated when the same PAT "
+                         "signs in somewhere else at the same time (create a dedicated PAT for Insight Engine); "
+                         "4) Server URL is your pod, e.g. https://prod-apsoutheast-b.online.tableau.com.") from None
+    return server
+
+
 def _tableau_objects(c):
     import tableauserverclient as TSC
-    auth = TSC.PersonalAccessTokenAuth(c["token_name"], c["token_secret"], site_id=c.get("site") or "")
-    server = TSC.Server(c["server_url"].rstrip("/"), use_server_version=True)
+    server = _tableau_sign_in(c)
     out = []
-    with server.auth.sign_in(auth):
+    with _signed(server):
         for wb in TSC.Pager(server.workbooks):
             if c.get("project") and (wb.project_name or "").lower() != c["project"].lower():
                 continue
@@ -416,12 +453,24 @@ def _tableau_objects(c):
     return out
 
 
+class _signed:
+    def __init__(self, server):
+        self.server = server
+
+    def __enter__(self):
+        return self.server
+
+    def __exit__(self, *a):
+        try:
+            self.server.auth.sign_out()
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def _tableau_load(c, objects):
-    import tableauserverclient as TSC
-    auth = TSC.PersonalAccessTokenAuth(c["token_name"], c["token_secret"], site_id=c.get("site") or "")
-    server = TSC.Server(c["server_url"].rstrip("/"), use_server_version=True)
+    server = _tableau_sign_in(c)
     frames, warns = [], []
-    with server.auth.sign_in(auth):
+    with _signed(server):
         vds = server.server_address.rstrip("/") + "/api/v1/vizql-data-service"
         hdr = {"X-Tableau-Auth": server.auth_token, "Content-Type": "application/json"}
         for o in objects:

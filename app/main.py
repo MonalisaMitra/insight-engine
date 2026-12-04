@@ -65,6 +65,8 @@ def friendly(e: Exception) -> str:
     """Readable connection errors instead of raw driver dumps."""
     msg = str(getattr(e, "orig", None) or e)
     msg = re.sub(r"\(Background on this error at:.*?\)", "", msg)
+    if re.match(r"^[\w ]+:\s*\n", msg):            # "Some Error: \n\n\t401001: summary\n\t\tdetail" — keep the detail
+        msg = re.sub(r"\s+", " ", msg)
     msg = re.sub(r"^\([\w.]+\)\s*", "", msg).strip()
     low = msg.lower()
     hints = [("password authentication failed", "Wrong username or password."),

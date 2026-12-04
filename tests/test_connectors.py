@@ -405,3 +405,27 @@ def test_driver_fails_cleanly(type_, cfg):
                                  "duckdb", "boto3", "pyarrow.flight", "google.oauth2.service_account", "pymysql", "pymssql", "oracledb", "psycopg2"])
 def test_driver_imports(mod):
     __import__(mod)
+
+
+def test_tableau_site_parsing_and_sign_in_errors(monkeypatch):
+    from app.sources import _tableau_target
+    assert _tableau_target({"server_url": "https://prod-apsoutheast-b.online.tableau.com/#/site/demoorg/home", "site": "demo org"}) == \
+        ("https://prod-apsoutheast-b.online.tableau.com", "demoorg")
+    assert _tableau_target({"server_url": "prod-apsoutheast-b.online.tableau.com/", "site": " acme "}) == ("https://prod-apsoutheast-b.online.tableau.com", "acme")
+    with pytest.raises(ValueError, match="content URL"):
+        _tableau_target({"server_url": "https://prod-apsoutheast-b.online.tableau.com", "site": "demo org"})
+    import tableauserverclient as TSC
+    from tableauserverclient.server.endpoint.exceptions import FailedSignInError
+
+    class Auth:
+        def sign_in(self, a):
+            raise FailedSignInError("401001", "Signin Error", "Error signing in to Tableau Server")
+
+    class Srv:
+        def __init__(self, *a, **k):
+            self.auth = Auth()
+    monkeypatch.setattr(TSC, "Server", Srv)
+    with pytest.raises(ValueError, match="401001.*PAT name"):
+        sources.list_objects("tableau", {"server_url": "https://x.online.tableau.com", "site": "acme", "token_name": "n", "token_secret": "s"}, [])
+    from app.main import friendly
+    assert "401001" in friendly(FailedSignInError("401001", "Signin Error", "bad token"))
