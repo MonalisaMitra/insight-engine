@@ -357,3 +357,8 @@ td.num, th.num { text-align: right; }
   .wiz-right { padding-left: 0; }
   .tile-grid { grid-template-columns: repeat(2, 1fr); }
 }
+
+.src-icon.logo { background: #fff; border: 1px solid var(--border); padding: 5px; }
+.src-icon.logo img { width: 100%; height: 100%; object-fit: contain; display: block; }
+.src-icon.big.logo { padding: 7px; }
+.src-icon.logo::after { display: none; }

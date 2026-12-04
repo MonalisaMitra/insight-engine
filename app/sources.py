@@ -105,9 +105,20 @@ SOURCE_TYPES.update(EXTRA_TYPES)
 _store.SECRET_FIELDS.update(f["key"] for t in SOURCE_TYPES.values() for f in t["fields"] if f.get("secret"))
 
 
+_LOGO_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "static", "logos")
+
+
+def _logo(type_id: str) -> str | None:
+    for ext in ("svg", "png"):
+        if os.path.exists(os.path.join(_LOGO_DIR, f"{type_id}.{ext}")):
+            return f"/static/logos/{type_id}.{ext}"
+    return None
+
+
 def public_types() -> list[dict]:
     order = {"databases": 0, "files": 1, "cloud": 2, "apps": 3, "mcp": 4}
-    items = [{"id": k, **{kk: vv for kk, vv in v.items() if kk not in ("family", "engine", "impl", "flavor")}} for k, v in SOURCE_TYPES.items()]
+    items = [{"id": k, "logo": _logo(k), **{kk: vv for kk, vv in v.items() if kk not in ("family", "engine", "impl", "flavor")}}
+             for k, v in SOURCE_TYPES.items()]
     return sorted(items, key=lambda t: (order.get(t["group"], 9), t["id"] in ("sqlite", "sql_url"), t["label"].lower()))
 
 

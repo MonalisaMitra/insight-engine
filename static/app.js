@@ -54,7 +54,8 @@ const ICONS = {
 };
 function iconHtml(icon, big = false) {
   const t0 = typeof icon === "object" ? icon : null;
-  const [t, c] = t0 && t0.badge ? [t0.badge, t0.color] : ICONS[t0 ? t0.icon : icon] || ["?", "#6b7280"];
+  if (t0 && t0.logo) return `<span class="src-icon logo${big ? " big" : ""}"><img src="${t0.logo}" alt="" loading="lazy"></span>`;
+  const [t, c] = t0 && t0.badge ? [t0.badge, t0.color] : ICONS[t0 ? t0.icon : icon] || ICONS.db || ["DB", "#6b7280"];
   return `<span class="src-icon${big ? " big" : ""}" style="--c:${c}">${esc(t)}</span>`;
 }
 const typeById = (id) => sourceTypes.find((t) => t.id === id) || { label: id, icon: id === "multi" ? "multi" : "db", fields: [] };

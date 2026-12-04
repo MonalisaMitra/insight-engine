@@ -14,7 +14,7 @@ import traceback
 
 import numpy as np
 from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -92,14 +92,42 @@ def startup():
     scheduler.start(run_question)
 
 
+def _asset_version() -> str:
+    import hashlib
+    h = hashlib.md5()
+    for root, _, files in os.walk(STATIC):
+        for f in sorted(files):
+            if f.endswith((".js", ".css")):
+                h.update(open(os.path.join(root, f), "rb").read())
+    return h.hexdigest()[:10]
+
+
+ASSET_V = _asset_version()
+
+
+def _versioned(name: str) -> HTMLResponse:
+    html = open(os.path.join(STATIC, name), encoding="utf-8").read()
+    for a in ("style.css", "render.js", "app.js"):
+        html = html.replace(f"/static/{a}\"", f"/static/{a}?v={ASSET_V}\"")
+    return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
+
+
+@app.middleware("http")
+async def revalidate_static(request, call_next):
+    resp = await call_next(request)
+    if request.url.path.startswith("/static/"):
+        resp.headers["Cache-Control"] = "public, max-age=31536000, immutable" if request.url.query.startswith("v=") else "no-cache"
+    return resp
+
+
 @app.get("/")
 def index():
-    return FileResponse(os.path.join(STATIC, "index.html"))
+    return _versioned("index.html")
 
 
 @app.get("/s/{share_id}")
 def share_page(share_id: str):
-    return FileResponse(os.path.join(STATIC, "share.html"))
+    return _versioned("share.html")
 
 
 @app.get("/api/health")
