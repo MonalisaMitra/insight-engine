@@ -22,3 +22,20 @@ pdfplumber>=0.11        # tables inside PDFs
 pyarrow>=15             # Parquet files
 
 # optional: snowflake-sqlalchemy, sqlalchemy-bigquery (use the "Other (connection URL)" tile)
+# --- extended connector catalogue (imported lazily) ---
+snowflake-connector-python
+google-cloud-bigquery
+db-dtypes
+google-auth
+databricks-sql-connector
+pyathena[pandas]
+boto3
+clickhouse-connect
+pyexasol
+firebolt-sdk
+teradatasql
+vertica-python
+impyla
+pymongo
+azure-storage-blob
+duckdb

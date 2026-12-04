@@ -53,10 +53,12 @@ const ICONS = {
   tableau: ["Tb", "#e97627"], salesforce: ["SF", "#00a1e0"], multi: ["MDB", "#6366f1"],
 };
 function iconHtml(icon, big = false) {
-  const [t, c] = ICONS[icon] || ["?", "#6b7280"];
+  const t0 = typeof icon === "object" ? icon : null;
+  const [t, c] = t0 && t0.badge ? [t0.badge, t0.color] : ICONS[t0 ? t0.icon : icon] || ["?", "#6b7280"];
   return `<span class="src-icon${big ? " big" : ""}" style="--c:${c}">${esc(t)}</span>`;
 }
 const typeById = (id) => sourceTypes.find((t) => t.id === id) || { label: id, icon: id === "multi" ? "multi" : "db", fields: [] };
+const typeIcon = (id) => (id === "multi" ? "multi" : typeById(id));
 
 /* ================================================================ user, theme */
 function renderUser() {
@@ -141,7 +143,7 @@ $("#scopeBtn").onclick = async (e) => {
   if (!pop.classList.contains("hidden")) { pop.classList.add("hidden"); return; }
   const { connections } = await api("/api/connections");
   pop.innerHTML = `<div class="pop-head"><b>Data used for chat</b><div class="muted">Only these connections are searched when you ask.</div></div>
-    ${connections.map((c) => `<label class="pop-row">${iconHtml(c.kind === "multi" ? "multi" : typeById(c.type).icon)}<span>${esc(c.name)}</span>
+    ${connections.map((c) => `<label class="pop-row">${iconHtml(c.kind === "multi" ? "multi" : typeIcon(c.type))}<span>${esc(c.name)}</span>
       <input type="checkbox" class="switch" data-id="${c.id}" ${c.use_for_chat ? "checked" : ""}></label>`).join("") || `<div class="muted pad">No connections yet.</div>`}
     <button type="button" data-goto="connections" class="pop-link">Manage connections →</button>`;
   pop.classList.remove("hidden");
@@ -627,7 +629,7 @@ async function loadConnections() {
     const dot = st.state === "ready" ? "ok" : st.state === "error" ? "err" : "load";
     const tr = document.createElement("tr");
     if (multiMode && multiSel.has(c.id)) tr.classList.add("sel");
-    tr.innerHTML = `<td><div class="name-cell">${iconHtml(isMulti ? "multi" : ty.icon)}<div><b>${esc(c.name)}</b>
+    tr.innerHTML = `<td><div class="name-cell">${iconHtml(isMulti ? "multi" : ty)}<div><b>${esc(c.name)}</b>
         <div class="status ${dot}" title="${esc(st.message || "")}">${st.state === "ready" ? `${c.tables.length} table${c.tables.length === 1 ? "" : "s"} loaded${isMulti && st.message ? " · " + esc(st.message) : ""}` : st.state === "error" ? "Error: " + esc((st.message || "").slice(0, 80)) : "Loading…"}</div></div></div></td>
       <td>${esc(c.type_label)}</td><td class="num">${isMulti ? `${c.object_count} sources` : c.object_count}</td>
       <td class="ellipsis" title="${esc(c.created_by)}">${esc(c.created_by)}</td><td>${fmtDate(c.created_at)}</td>
@@ -719,28 +721,34 @@ function renderWizard() {
 
 function wizStep1() {
   const body = $("#wizBody");
-  const groups = { databases: "Databases", files: "File Upload", mcp: "MCP" };
+  const groups = { databases: "Databases", files: "File Upload", cloud: "Cloud Storage", apps: "Apps & APIs", mcp: "MCP" };
   const ty = typeById(W.type);
   if (!W.nameTouched) W.name = `${ty.label} — `;
+  const q = (W.search || "").toLowerCase();
+  const shown = sourceTypes.filter((t) => (q ? t.label.toLowerCase().includes(q) : t.group === W.tab));
   body.innerHTML = `<p class="lead">Pick a source and enter read-only credentials. We test the connection before you move on.</p>
     <div class="wiz-cols">
       <div class="wiz-left">
-        <div class="field-label">Data source</div>
-        <div class="tabs">${Object.entries(groups).map(([k, v]) => `<button type="button" data-tab="${k}" class="${W.tab === k ? "active" : ""}">${v}</button>`).join("")}</div>
-        <div class="tile-grid">${sourceTypes.filter((t) => t.group === W.tab).map((t) => `
-          <button type="button" class="tile ${t.id === W.type ? "active" : ""}" data-type="${t.id}">${iconHtml(t.icon, true)}<span>${esc(t.label)}</span></button>`).join("")}</div>
+        <div class="field-label row-between">Data source <span class="muted small">${sourceTypes.length} connectors</span></div>
+        <div class="search tile-search"><span>⌕</span><input id="srcSearch" placeholder="Search connectors (e.g. Snowflake, S3, Looker)" value="${esc(W.search || "")}"></div>
+        <div class="tabs">${Object.entries(groups).map(([k, v]) => `<button type="button" data-tab="${k}" class="${!q && W.tab === k ? "active" : ""}">${v}
+          <span class="cnt">${sourceTypes.filter((t) => t.group === k).length}</span></button>`).join("")}</div>
+        <div class="tile-grid">${shown.map((t) => `
+          <button type="button" class="tile ${t.id === W.type ? "active" : ""}" data-type="${t.id}" title="${esc(t.label)}">${iconHtml(t, true)}<span>${esc(t.label)}</span></button>`).join("") || `<div class="empty">No connector matches “${esc(W.search)}”.</div>`}</div>
         <div class="soon">Coming soon…</div>
       </div>
       <div class="wiz-right" id="wizForm"></div>
     </div>`;
+  const si = $("#srcSearch");
+  si.oninput = () => { W.search = si.value; const pos = si.selectionStart; wizStep1(); const n = $("#srcSearch"); n.focus(); n.setSelectionRange(pos, pos); };
   $$(".tabs [data-tab]", body).forEach((b) => (b.onclick = () => {
-    W.tab = b.dataset.tab;
+    W.tab = b.dataset.tab; W.search = "";
     const first = sourceTypes.find((t) => t.group === W.tab);
     if (typeById(W.type).group !== W.tab && first) { W.type = first.id; W.config = {}; W.uploadId = null; W.files = []; W.copyFrom = null; W.credMode = "new"; }
     wizStep1();
   }));
   $$(".tile", body).forEach((b) => (b.onclick = () => {
-    if (W.type !== b.dataset.type) { W.type = b.dataset.type; W.config = {}; W.uploadId = null; W.files = []; W.copyFrom = null; W.credMode = "new"; }
+    if (W.type !== b.dataset.type) { W.type = b.dataset.type; W.config = {}; W.uploadId = null; W.files = []; W.copyFrom = null; W.credMode = "new"; W.tab = typeById(W.type).group; }
     wizStep1();
   }));
   renderForm();
@@ -750,14 +758,14 @@ async function renderForm() {
   const ty = typeById(W.type);
   const box = $("#wizForm");
   const upload = ty.upload;
-  const canCopy = !upload && W.type !== "sql_url";
+  const canCopy = (!upload || ty.upload_optional) && W.type !== "sql_url" && ty.fields.length > 0;
   const saved = canCopy ? (await api("/api/connections?type=" + W.type)).connections.filter((c) => c.id !== W.editId) : [];
   box.innerHTML = `<label class="field">Connection name<input id="connName" value="${esc(W.name)}"></label>
     ${canCopy ? `<div class="seg2"><button type="button" data-cm="new" class="${W.credMode === "new" ? "active" : ""}">${W.editId ? "Keep / change credentials" : "Enter new credentials"}</button>
       <button type="button" data-cm="copy" class="${W.credMode === "copy" ? "active" : ""}" ${saved.length ? "" : "disabled title='No saved connections of this type yet'"}>Copy from a saved connection</button></div>` : ""}
     ${W.credMode === "copy" ? `<label class="field">Saved connection<select id="copySel"><option value="">Choose…</option>${saved.map((c) => `<option value="${c.id}" ${W.copyFrom === c.id ? "selected" : ""}>${esc(c.name)}</option>`).join("")}</select></label>` : ""}
     ${upload ? `<label class="drop" id="drop"><input type="file" ${upload === "folder" ? "webkitdirectory directory multiple" : `multiple accept="${upload.join(",")}"`}>
-        <span>${W.files.length ? W.files.map(esc).join("<br>") : `${upload === "folder" ? "Choose a folder" : "Drop files here or click to browse"}<br><small>${upload === "folder" ? "CSV, Excel, JSON, XML, Parquet and PDF files inside it" : upload.join(" · ")}</small>`}</span></label>
+        <span>${W.files.length ? W.files.map(esc).join("<br>") : `${upload === "folder" ? "Choose a folder" : "Drop files here or click to browse"}${ty.upload_optional ? " (optional)" : ""}<br><small>${upload === "folder" ? "CSV, Excel, JSON, XML, Parquet and PDF files inside it" : upload.join(" · ")}</small>`}</span></label>
         ${W.editId && !W.files.length ? `<div class="hint">Leave empty to keep the files already uploaded.</div>` : ""}` : ""}
     <div class="form-grid">${ty.fields.filter((f) => !f.advanced).map(fieldHtml).join("")}</div>
     ${ty.fields.some((f) => f.advanced) ? `<details class="adv"><summary>Advanced</summary><div class="form-grid">${ty.fields.filter((f) => f.advanced).map(fieldHtml).join("")}</div></details>` : ""}
@@ -812,7 +820,9 @@ function fieldHtml(f) {
   const v = W.config[f.key] ?? f.default ?? "";
   const saved = (W.editId || W.copyFrom) && f.secret;
   const cls = `field${f.half ? " half" : ""}`;
-  if (f.type === "checkbox") return `<label class="${cls} check"><input type="checkbox" data-key="${f.key}" ${v === true || v === "true" ? "checked" : ""}> ${esc(f.label)}</label>`;
+  if (f.type === "checkbox") return `<label class="${cls} check"><input type="checkbox" data-key="${f.key}" ${v === true || v === "true" || v === "on" ? "checked" : ""}> ${esc(f.label)}</label>`;
+  if (f.type === "textarea") return `<label class="${cls}">${esc(f.label)}<textarea data-key="${f.key}" rows="4" spellcheck="false"
+    placeholder="${saved ? "•••••••• saved — leave blank to keep" : esc(f.placeholder || "")}">${f.secret ? "" : esc(v)}</textarea></label>`;
   if (f.options) return `<label class="${cls}">${esc(f.label)}<select data-key="${f.key}">${f.options.map((o) => `<option ${String(v) === o ? "selected" : ""}>${esc(o)}</option>`).join("")}</select></label>`;
   return `<label class="${cls}">${esc(f.label)}<input data-key="${f.key}" type="${f.type === "password" ? "password" : "text"}" autocomplete="off"
     value="${f.secret ? "" : esc(v)}" placeholder="${saved ? "•••••••• saved — leave blank to keep" : esc(f.placeholder || "")}"></label>`;
@@ -894,7 +904,7 @@ function wizStep4() {
   const conf = Object.entries(W.config).filter(([k, v]) => v !== "" && v !== null && v !== undefined && !ty.fields.find((f) => f.key === k && f.secret));
   $("#wizBody").innerHTML = `<p class="lead">Confirm and go live. You can change anything later from Connection History.</p>
     <div class="review">
-      <div class="rev-card"><div class="rev-h">${iconHtml(ty.icon, true)}<div><b>${esc(W.name)}</b><div class="muted small">${esc(ty.label)}</div></div></div>
+      <div class="rev-card"><div class="rev-h">${iconHtml(ty, true)}<div><b>${esc(W.name)}</b><div class="muted small">${esc(ty.label)}</div></div></div>
         ${conf.map(([k, v]) => `<div class="kv"><span>${esc(k)}</span><b>${esc(v)}</b></div>`).join("")}
         ${W.files.length ? `<div class="kv"><span>files</span><b>${W.files.length}</b></div>` : ""}
         ${W.copyFrom ? `<div class="kv"><span>credentials</span><b>copied from a saved connection</b></div>` : ""}</div>

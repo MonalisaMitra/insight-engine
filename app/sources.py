@@ -91,12 +91,40 @@ SOURCE_TYPES: dict[str, dict] = {
 }
 
 
+from . import store as _store  # noqa: E402
+from .extra_sources import EXTRA_TYPES, FAMILY  # noqa: E402
+
+_BADGES = {"mysql": ("My", "#00758f"), "postgresql": ("Pg", "#336791"), "mssql": ("MS", "#cc2927"), "oracle": ("Or", "#c74634"),
+           "rds_mysql": ("RDS", "#ff9900"), "sqlite": ("SQ", "#0f80cc"), "sql_url": ("DB", "#6b7280"), "excel": ("XLS", "#1d6f42"),
+           "csv": ("CSV", "#475569"), "xml": ("XML", "#2563eb"), "folder": ("▤", "#d4a017"), "pdf": ("PDF", "#d93025"),
+           "parquet": ("PQ", "#3b82f6"), "sharepoint": ("SP", "#038387"), "web": ("URL", "#6b7280"), "tableau": ("Tb", "#e97627"),
+           "salesforce": ("SF", "#00a1e0")}
+for _k, (_b, _c) in _BADGES.items():
+    SOURCE_TYPES[_k].update(badge=_b, color=_c)
+SOURCE_TYPES.update(EXTRA_TYPES)
+_store.SECRET_FIELDS.update(f["key"] for t in SOURCE_TYPES.values() for f in t["fields"] if f.get("secret"))
+
+
 def public_types() -> list[dict]:
-    return [{"id": k, **{kk: vv for kk, vv in v.items()}} for k, v in SOURCE_TYPES.items()]
+    order = {"databases": 0, "files": 1, "cloud": 2, "apps": 3, "mcp": 4}
+    items = [{"id": k, **{kk: vv for kk, vv in v.items() if kk not in ("family", "engine", "impl", "flavor")}} for k, v in SOURCE_TYPES.items()]
+    return sorted(items, key=lambda t: (order.get(t["group"], 9), t["id"] in ("sqlite", "sql_url"), t["label"].lower()))
 
 
 # ====================================================================== databases
+ENGINE_ALIAS = {"mysql": "mysql", "mysql_ssl": "rds_mysql", "postgresql": "postgresql", "mssql": "mssql"}
+
+
 def db_url(type_: str, c: dict) -> tuple[str | URL, dict]:
+    from .extra_sources import EXTRA_TYPES
+    if type_ in EXTRA_TYPES and EXTRA_TYPES[type_]["family"] == "sqlalchemy":
+        eng = EXTRA_TYPES[type_]["engine"]
+        if eng == "cloud_sql":
+            eng = {"MySQL": "mysql", "SQL Server": "mssql"}.get(c.get("engine"), "postgresql")
+        base = ENGINE_ALIAS[eng]
+        if base == "rds_mysql" and c.get("ssl") in (False, "false", "off", 0):
+            base = "mysql"
+        return db_url(base, c)
     args: dict = {}
     port = int(c.get("port") or {"mysql": 3306, "rds_mysql": 3306, "postgresql": 5432, "mssql": 1433, "oracle": 1521}.get(type_, 0)) or None
     common = dict(username=c.get("username") or None, password=c.get("password") or None, host=c.get("host"), port=port)
@@ -150,8 +178,11 @@ def _db_objects(type_, c, files):
     try:
         with eng.connect() as cx:
             cx.execute(text("SELECT 1" if eng.dialect.name != "oracle" else "SELECT 1 FROM dual"))
-        insp = inspect(eng)
-        default = insp.default_schema_name
+        try:
+            insp = inspect(eng)
+            default = insp.default_schema_name
+        except Exception:  # noqa: BLE001 — PostgreSQL-protocol servers (Incorta, Denodo…) without a full pg_catalog
+            return _info_schema_objects(eng, c), {"dialect": eng.dialect.name}
         schemas = [c["schema"]] if c.get("schema") else [s for s in insp.get_schema_names()
                                                          if s.lower() not in SYSTEM_SCHEMAS and not s.lower().startswith(("pg_", "apex_"))]
         if eng.dialect.name == "oracle" and not c.get("schema"):
@@ -172,6 +203,16 @@ def _db_objects(type_, c, files):
         eng.dispose()
 
 
+def _info_schema_objects(eng, c):
+    sql = "SELECT table_schema, table_name, table_type FROM information_schema.tables WHERE table_schema NOT IN ('information_schema','pg_catalog')"
+    if c.get("schema"):
+        sql += f" AND table_schema = '{c['schema']}'"
+    with eng.connect() as cx:
+        rows = cx.execute(text(sql)).fetchall()
+    return [{"name": f"{r[0]}.{r[1]}" if r[0] not in ("public", None, "") else r[1], "kind": "view" if "VIEW" in str(r[2]).upper() else "table",
+             "detail": r[0] or ""} for r in rows]
+
+
 def _db_load(type_, c, objects, files, limit=None):
     limit = limit or ROW_LIMIT
     eng = _engine(type_, c, files)
@@ -184,8 +225,14 @@ def _db_load(type_, c, objects, files, limit=None):
                 name = o if isinstance(o, str) else o["name"]
                 sch, tbl = (name.split(".", 1) if "." in name and not _exists(eng, name) else (None, name))
                 try:
-                    t = Table(tbl, md, autoload_with=eng, schema=sch)
-                    df = pd.read_sql(select(t).limit(limit), cx)
+                    try:
+                        t = Table(tbl, md, autoload_with=eng, schema=sch)
+                        df = pd.read_sql(select(t).limit(limit), cx)
+                    except Exception:  # noqa: BLE001 — reflection unsupported: plain quoted SELECT
+                        cx.rollback()
+                        q = eng.dialect.identifier_preparer.quote
+                        ident = ".".join(q(p) for p in ([sch, tbl] if sch else [tbl]))
+                        df = pd.read_sql(text(f"SELECT * FROM {ident} LIMIT {int(limit)}"), cx)
                     if len(df) == limit and limit == ROW_LIMIT:
                         warns.append(f"'{name}' capped at {ROW_LIMIT:,} rows.")
                     frames.append((name, df, label, "table"))
@@ -414,7 +461,8 @@ def _sf_load(c, objects):
 
 
 # ====================================================================== dispatch
-DB_TYPES = {"mysql", "postgresql", "mssql", "oracle", "rds_mysql", "sqlite", "sql_url"}
+DB_TYPES = {"mysql", "postgresql", "mssql", "oracle", "rds_mysql", "sqlite", "sql_url"} | \
+    {k for k, v in EXTRA_TYPES.items() if v["family"] == "sqlalchemy"}
 FILE_TYPES = {"excel", "csv", "xml", "folder", "pdf", "parquet"}
 
 
@@ -426,6 +474,8 @@ def list_objects(type_: str, c: dict, files: list) -> tuple[list[dict], dict]:
         raise ValueError("Please fill in: " + ", ".join(missing))
     if type_ in DB_TYPES:
         return _db_objects(type_, c, files)
+    if type_ in EXTRA_TYPES:
+        return FAMILY[EXTRA_TYPES[type_]["family"]][0](type_, c, files)
     if type_ in FILE_TYPES or type_ in ("sharepoint", "web"):
         if type_ == "sharepoint":
             files = _sp_files(c)
@@ -449,6 +499,8 @@ def load(type_: str, c: dict, objects: list, files: list, limit: int | None = No
     names = {o if isinstance(o, str) else o["name"] for o in objects}
     if type_ in DB_TYPES:
         return _db_load(type_, c, objects, files, limit)
+    if type_ in EXTRA_TYPES:
+        return FAMILY[EXTRA_TYPES[type_]["family"]][1](type_, c, objects, files, limit)
     if type_ in FILE_TYPES or type_ in ("sharepoint", "web"):
         if type_ == "sharepoint":
             files = _sp_files(c)

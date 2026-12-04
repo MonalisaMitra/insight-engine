@@ -69,3 +69,19 @@ On first start, a demo retail database is registered as a normal connection, so 
 * **Identity, not authentication:** the profile name/e-mail labels your work, but there is no login. Put the app behind SSO or a proxy before connecting production data.
 * **Memory:** selected objects are loaded into memory, which is fine up to a few hundred thousand rows per table. For large warehouses, select views or summary tables.
 * **Schedules on Render:** schedules run while the server is awake. The free plan sleeps after 15 minutes idle, so use a paid instance (or an uptime ping) for reliable schedules.
+
+
+## Connector catalogue (69 sources)
+
+Mirrors Tableau's *Connect to Data* list. Wizard tabs: **Databases · File Upload · Cloud Storage · Apps & APIs · MCP**, with search.
+
+| Family | Connectors |
+|---|---|
+| MySQL protocol | MySQL, MariaDB, SingleStore, Amazon Aurora for MySQL, AWS RDS MySQL, Alibaba AnalyticDB for MySQL, Alibaba Data Lake Analytics, MongoDB BI Connector |
+| PostgreSQL protocol | PostgreSQL, Amazon Redshift, Incorta, Denodo, Denodo JDBC |
+| SQL Server | Microsoft SQL Server, Azure SQL Database, Azure Synapse Analytics; Google Cloud SQL (MySQL/PostgreSQL/SQL Server) |
+| Native drivers | Oracle, Snowflake, Databricks, Amazon Athena, Google BigQuery (+JDBC), ClickHouse, Exasol, Firebolt, Teradata, Vertica, DuckDB/MotherDuck, MongoDB SQL Interface |
+| HiveServer2 | Impala, Cloudera, Spark SQL, Kyvos, AtScale |
+| HTTP / Flight | Presto, Starburst (Trino), Dremio (Arrow Flight) |
+| Cloud storage | Amazon S3, Azure Data Lake Gen2, Box, Dropbox, Google Drive, OneDrive & SharePoint Online, SharePoint Lists |
+| Apps & APIs | Tableau, Tableau Semantics, Salesforce, Salesforce Data Cloud, Looker, dbt Semantic Layer, Marketing Cloud Intelligence, Google Analytics 4, Esri, OData, REST API, Palantir Foundry |
