@@ -1,0 +1,102 @@
+"""The optional Qwen layer, tested against a fake model (no network, no API key needed)."""
+import json
+import os
+import tempfile
+import time
+
+os.environ.setdefault("IE_DATA_DIR", tempfile.mkdtemp(prefix="ie_test_"))
+
+import pytest  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
+
+from app import llm  # noqa: E402
+from app.main import app  # noqa: E402
+
+
+@pytest.fixture(scope="module")
+def client():
+    with TestClient(app) as c:
+        for _ in range(60):
+            cs = c.get("/api/connections").json()["connections"]
+            if cs and all(x["status"].get("state") == "ready" for x in cs):
+                break
+            time.sleep(0.25)
+        yield c
+
+
+@pytest.fixture
+def fake_qwen(monkeypatch):
+    """Replaces the HTTP call with a scripted model and records what it was sent."""
+    calls = []
+    script = {}
+
+    def fake_chat(messages, **kw):
+        calls.append({"messages": messages, **kw})
+        sysmsg = messages[0]["content"]
+        if sysmsg.startswith("You route"):
+            return {"content": json.dumps(script.get("route", {"action": "chat"}))}
+        if sysmsg.startswith("You are a senior business analyst"):
+            return {"content": "Revenue is **up**. Focus on the West."}
+        if sysmsg.startswith("You are Insight Engine's AI analyst"):
+            if kw.get("tools") and not any(m["role"] == "tool" for m in messages):
+                return {"content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {
+                    "name": "run_analysis", "arguments": json.dumps({"question": "revenue by region"})}}]}
+            tool_out = next(m["content"] for m in messages if m["role"] == "tool")
+            return {"content": "Here is what I found.\n- evidence: " + json.loads(tool_out)["headline"][:40]}
+        return {"content": "OK"}
+
+    monkeypatch.setenv("QWEN_API_KEY", "test-key")
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    return calls, script
+
+
+def test_ai_off_without_key(client, monkeypatch):
+    monkeypatch.delenv("QWEN_API_KEY", raising=False)
+    monkeypatch.delenv("DASHSCOPE_API_KEY", raising=False)
+    assert client.get("/api/ai/status").json()["enabled"] is False
+    r = client.post("/api/ask", json={"question": "total revenue", "session_id": "ai0", "mode": "ai"}).json()
+    assert "ai_answer" not in r and r["headline"]          # falls back to the engine
+    assert client.post("/api/ai/summary", json={"question": "x", "result": {}}).status_code == 400
+
+
+def test_summary_uses_only_engine_facts(client, fake_qwen):
+    calls, _ = fake_qwen
+    res = client.post("/api/ask", json={"question": "revenue by region", "session_id": "ai1"}).json()
+    r = client.post("/api/ai/summary", json={"question": "revenue by region", "result": res}).json()
+    assert "Focus on the West" in r["summary"]
+    sent = calls[-1]["messages"][1]["content"]
+    assert "Facts (JSON)" in sent and res["headline"].replace("**", "")[:20] in sent
+
+
+def test_ai_chat_calls_engine_for_numbers(client, fake_qwen):
+    calls, _ = fake_qwen
+    r = client.post("/api/ask", json={"question": "what should I focus on?", "session_id": "ai2", "mode": "ai"}).json()
+    assert r["ai_answer"].startswith("Here is what I found")
+    assert r["ai_analyses"][0]["question"] == "revenue by region"
+    assert r["charts"] or r["table"]                      # the engine's chart/table is shown with the answer
+    assert "Table `" in calls[0]["messages"][0]["content"]  # schema context, not raw rows
+
+
+def test_fallback_rewrites_unclear_question(client, fake_qwen):
+    calls, script = fake_qwen
+    script["route"] = {"action": "analysis", "question": "revenue by region"}
+    r = client.post("/api/ask", json={"question": "zzqx blorp gizmo?", "session_id": "ai3"}).json()
+    assert any("AI rephrased" in n for n in r["notes"])
+    assert r["interpretation"]["intent"] == "breakdown"
+    assert r["interpretation"]["question"] == "zzqx blorp gizmo?"
+
+
+def test_engine_mode_never_calls_ai(client, fake_qwen):
+    calls, _ = fake_qwen
+    client.post("/api/ask", json={"question": "zzqx blorp gizmo?", "session_id": "ai4", "mode": "engine"})
+    assert not calls
+
+
+def test_ai_error_falls_back_to_engine(client, monkeypatch):
+    monkeypatch.setenv("QWEN_API_KEY", "bad")
+
+    def boom(*a, **k):
+        raise llm.AIError("Qwen rejected the API key (401).")
+    monkeypatch.setattr(llm, "chat", boom)
+    r = client.post("/api/ask", json={"question": "total revenue", "session_id": "ai5", "mode": "ai"}).json()
+    assert r["headline"] and "ai_answer" not in r

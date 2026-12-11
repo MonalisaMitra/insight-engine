@@ -6,6 +6,31 @@ const NEG = "#ec4647";
 
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const md = (s) => esc(s).replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>").replace(/\*(.+?)\*/g, "<em>$1</em>");
+/* small markdown for AI text: paragraphs, bullet/numbered lists, bold/italic */
+function mdBlock(text) {
+  const out = []; let list = null;
+  const close = () => { if (list) { out.push(`</${list}>`); list = null; } };
+  String(text ?? "").split(/\n/).forEach((raw) => {
+    const line = raw.trim();
+    let m;
+    if (!line) { close(); return; }
+    if ((m = line.match(/^[-*•]\s+(.*)$/))) { if (list !== "ul") { close(); out.push("<ul>"); list = "ul"; } out.push(`<li>${md(m[1])}</li>`); return; }
+    if ((m = line.match(/^\d+[.)]\s+(.*)$/))) { if (list !== "ol") { close(); out.push("<ol>"); list = "ol"; } out.push(`<li>${md(m[1])}</li>`); return; }
+    close();
+    if ((m = line.match(/^#{1,6}\s+(.*)$/))) { out.push(`<p><strong>${md(m[1])}</strong></p>`); return; }
+    out.push(`<p>${md(line)}</p>`);
+  });
+  close();
+  return out.join("");
+}
+const aiBadge = (model) => `<span class="ai-badge" title="Written by ${esc(model || "Qwen")}">✨ AI${model ? " · " + esc(model) : ""}</span>`;
+
+function setAiSummary(card, text, model) {
+  let box = $(".ai-summary", card);
+  if (!box) { box = document.createElement("div"); box.className = "ai-summary"; $(".headline", card).after(box); }
+  box.innerHTML = text === null ? `${aiBadge(model)}<span class="muted">Writing a summary…</span>` : `${aiBadge(model)}${mdBlock(text)}`;
+}
+
 const plain = (s) => String(s ?? "").replace(/\*\*/g, "").replace(/[▲▼■]/g, "");
 
 function compact(v, pct) {
@@ -39,6 +64,14 @@ function renderAnswerCard(res, question, opts = {}) {
     <details class="datatable"><summary>Show data</summary><div class="tablewrap"></div></details>
     <footer class="interp"></footer><div class="followups-label">Ask a follow-up</div><div class="chips followups"></div>`;
   $(".headline", card).innerHTML = md(res.headline);
+  if (res.ai_answer) {
+    const ai = document.createElement("div");
+    ai.className = "ai-answer";
+    ai.innerHTML = aiBadge(res.ai?.model) + mdBlock(res.ai_answer) +
+      ((res.ai_analyses || []).length ? `<details class="ai-steps"><summary>How I worked this out (${res.ai_analyses.length} ${res.ai_analyses.length === 1 ? "analysis" : "analyses"})</summary><ul>${
+        res.ai_analyses.map((a) => `<li><b>${esc(a.question)}</b> — ${md(a.headline)}</li>`).join("")}</ul></details>` : "");
+    $(".headline", card).replaceWith(ai);
+  } else if (res.ai_summary) setAiSummary(card, res.ai_summary, res.ai_summary_model);
   $(".notes", card).innerHTML = (res.notes || []).map((n) => `<div>${md(n)}</div>`).join("");
   $(".filters", card).innerHTML = (res.filters_applied || []).map((f) => `<span>Filter: ${esc(f)}</span>`).join("");
   $(".kpis", card).innerHTML = (res.kpis || []).map((k) => `

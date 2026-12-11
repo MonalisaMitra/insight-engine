@@ -293,7 +293,8 @@ async function ask(question, forceIntent = null, replace = null) {
   replace ? replace.el.replaceWith(typing) : thread.appendChild(typing);
   typing.scrollIntoView({ behavior: "smooth", block: "end" });
   try {
-    const res = await post("/api/ask", { question, session_id: chat.id, table: pinnedTable || null, force_intent: forceIntent });
+    const mode = forceIntent ? "auto" : aiMode ? "ai" : "auto";
+    const res = await post("/api/ask", { question, session_id: chat.id, table: pinnedTable || null, force_intent: forceIntent, mode });
     let idx;
     if (replace) { idx = replace.idx; chat.messages[idx] = { q: question, res: slim(res), t: Date.now() }; }
     else { chat.messages.push({ q: question, res: slim(res), t: Date.now() }); idx = chat.messages.length - 1; }
@@ -305,12 +306,45 @@ async function ask(question, forceIntent = null, replace = null) {
     const card = answerCard(res, question, idx);
     typing.replaceWith(card);
     card.scrollIntoView({ behavior: "smooth", block: "start" });
+    addAiSummary(res, question, card, chat, idx);
   } catch (e) {
     typing.className = "answer error-card";
     typing.innerHTML = `<div class="headline">Something went wrong: ${esc(e.message)}</div><div class="muted">Please try again or rephrase your question.</div>`;
   }
 }
 $("#composer").onsubmit = (e) => { e.preventDefault(); const q = $("#q").value; $("#q").value = ""; ask(q); };
+
+/* ---------------------------------------------------------------- optional AI layer (Qwen) */
+let aiInfo = { enabled: false };
+let aiMode = false;
+try { aiMode = localStorage.getItem("ie_ai_mode") === "1"; } catch {}
+const SKIP_SUMMARY = ["help", "list_tables", "describe", "show_rows"];
+async function addAiSummary(res, question, card, chat, idx) {
+  if (!aiInfo.enabled || res.ai_answer || res.ai_summary || !res.headline || !res.interpretation) return;
+  if (SKIP_SUMMARY.includes(res.interpretation.intent)) return;
+  setAiSummary(card, null, aiInfo.model);
+  try {
+    const r = await post("/api/ai/summary", { question, result: slim(res) });
+    res.ai_summary = r.summary; res.ai_summary_model = r.model;
+    setAiSummary(card, r.summary, r.model);
+    if (chat && chat.messages[idx]) { chat.messages[idx].res.ai_summary = r.summary; chat.messages[idx].res.ai_summary_model = r.model; saveChats(); }
+  } catch (e) { $(".ai-summary", card)?.remove(); console.warn("AI summary:", e.message); }
+}
+async function initAi() {
+  try { aiInfo = await api("/api/ai/status"); } catch { aiInfo = { enabled: false }; }
+  const btn = $("#aiToggle");
+  if (!btn) return;
+  if (!aiInfo.enabled) { btn.classList.add("hidden"); aiMode = false; return; }
+  btn.classList.remove("hidden");
+  const paint = () => {
+    btn.classList.toggle("on", aiMode);
+    btn.title = aiMode ? `AI chat is on (${aiInfo.model}): open-ended answers, numbers still come from your data. Click to switch off.`
+                       : `Click to chat with AI (${aiInfo.model}). When off, AI still helps with questions the engine doesn't understand.`;
+    $("#q").placeholder = aiMode ? "Ask anything about your data, e.g. what should I focus on this quarter?" : "e.g. why did sales change last month?";
+  };
+  btn.onclick = () => { aiMode = !aiMode; try { localStorage.setItem("ie_ai_mode", aiMode ? "1" : "0"); } catch {} paint(); $("#q").focus(); };
+  paint();
+}
 
 /* ---------------------------------------------------------------- answer + action bar */
 function answerCard(res, question, idx, opts = {}) {
@@ -391,7 +425,7 @@ function interpFooter(it, question) {
 function speak(res, btn) {
   if (!("speechSynthesis" in window)) { toast("Read-aloud isn't supported in this browser."); return; }
   if (speechSynthesis.speaking) { speechSynthesis.cancel(); btn.classList.remove("on"); return; }
-  const parts = [plain(res.headline), ...((res.pulse && res.pulse.summary) || []).map(plain), ...(res.insights || []).slice(0, 3).map(plain)];
+  const parts = [plain(res.ai_answer || res.headline), plain(res.ai_summary || ""), ...((res.pulse && res.pulse.summary) || []).map(plain), ...(res.insights || []).slice(0, 3).map(plain)];
   const u = new SpeechSynthesisUtterance(parts.join(". ").replace(/\s+/g, " "));
   u.rate = 1.02;
   u.onend = () => btn.classList.remove("on");
@@ -985,6 +1019,7 @@ async function refreshModel() {
   $("#connType").innerHTML = `<option value="">All source types</option>` + types.map((t) => `<option value="${t.id}">${esc(t.label)}</option>`).join("") + `<option value="multi">Multi DB</option>`;
   askProfile();
   refreshModel();
+  initAi();
   refreshScope();
   await loadSources();
   if (chats.length && chats[0].messages.length) openChat(chats[0].id); else newChat();

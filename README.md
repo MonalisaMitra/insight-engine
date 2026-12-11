@@ -1,6 +1,6 @@
 # Insight Engine
 
-Ask questions about your data in plain English and get answers with KPIs, charts and Pulse-style insights (what changed, why, and what's unusual). It uses **no LLM**: the language understanding is Insight Engine's own machine-learning model, trained from scratch at startup.
+Ask questions about your data in plain English and get answers with KPIs, charts and Pulse-style insights (what changed, why, and what's unusual). It needs **no LLM**: the language understanding is Insight Engine's own machine-learning model, trained from scratch at startup. An optional Qwen layer adds AI summaries and chat (see *Optional AI layer*).
 
 ```
 "how are sales doing?"            "top 5 customers by profit in 2024"    "compare sales_india vs sales_us revenue"
@@ -52,6 +52,20 @@ On first start, a demo retail database is registered as a normal connection, so 
 3. **Intent model:** TF-IDF (word + character n-grams) and logistic regression over 14 intents, trained on about 4,700 generated questions. It retrains on every 👍 and *Fix interpretation*.
 4. **Planner + analytics:** pandas and scikit-learn (regression, random-forest drivers, isolation forest, backtested forecasts) with template-written insights.
 
+## Optional AI layer (Qwen)
+
+Insight Engine works without any LLM. If you set `QWEN_API_KEY` (Alibaba Cloud Model Studio / DashScope), three extras switch on:
+
+| Feature | What it does |
+|---|---|
+| **AI summary** | After each answer, a short ✨ AI paragraph explains the result in plain English. Qwen only sees the numbers the engine already calculated and is told never to invent figures. |
+| **AI fallback** | When the built-in model isn't confident, Qwen rewrites the question into one the engine understands (shown as *AI rephrased your question as …*), or hands open-ended questions to AI chat. |
+| **✨ AI chat** | Click **✨ AI** next to *Ask* for open-ended questions ("what should I focus on this quarter?"). Qwen calls the engine (`run_analysis`) to get real numbers, then explains them. *How I worked this out* lists the analyses it ran. |
+
+What Qwen receives: table and column names, summary statistics, the most common category values, and analysis results. It doesn't receive raw tables. Keep this in mind for client data and data-residency rules.
+
+`GET /api/ai/status?check=true` tests the key. `GET /api/health` shows the AI status too.
+
 ## Configuration (environment variables)
 
 | Variable | Purpose |
@@ -62,6 +76,10 @@ On first start, a demo retail database is registered as a normal connection, so 
 | `IE_PUBLIC_URL` | Link to the app included in scheduled e-mails. |
 | `IE_ROW_LIMIT` | Max rows loaded per table (default 200,000). |
 | `IE_LOAD_DEMO` | `1` registers the demo database on first start. |
+| `QWEN_API_KEY` | Turns on the optional AI layer (also read from `DASHSCOPE_API_KEY`). |
+| `QWEN_MODEL` | Qwen model, default `qwen-plus` (e.g. `qwen-turbo`, `qwen-max`). |
+| `QWEN_BASE_URL` | Default `https://dashscope-intl.aliyuncs.com/compatible-mode/v1` (international). Mainland-China accounts: `https://dashscope.aliyuncs.com/compatible-mode/v1`. |
+| `AI_ENABLED` | `0` switches the AI layer off without removing the key. |
 
 ## Notes and limits
 

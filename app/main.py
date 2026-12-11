@@ -18,7 +18,7 @@ from fastapi.responses import HTMLResponse, FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import connmgr, scheduler, sources, store
+from . import connmgr, llm, scheduler, sources, store
 from .analytics import pulse
 from .analytics.common import Result, apply_filters, period_label
 from .analytics.engine import run
@@ -92,6 +92,8 @@ def startup():
     connmgr.seed_demo()
     connmgr.load_all_background()
     scheduler.start(run_question)
+    if llm.enabled():
+        threading.Thread(target=llm.ping, daemon=True).start()
 
 
 def _asset_version() -> str:
@@ -135,7 +137,7 @@ def share_page(share_id: str):
 @app.get("/api/health")
 def health():
     return {"ok": True, "tables": len(catalog.tables), "model_ready": model.pipe is not None,
-            "store": store.engine.dialect.name, "smtp": scheduler.smtp_configured()}
+            "store": store.engine.dialect.name, "smtp": scheduler.smtp_configured(), "ai": llm.status()}
 
 
 # ================================================================== data connection wizard
@@ -377,23 +379,58 @@ class AskReq(BaseModel):
     table: str | None = None
     force_intent: str | None = None
     scope: list[str] | None = None
+    mode: str = "auto"          # auto: engine, with AI fallback when unsure · ai: AI chat · engine: never use AI
+
+
+def _empty(msg: str, t0: float) -> dict:
+    return {"headline": msg, "insights": [], "kpis": [], "charts": [], "table": None, "notes": [], "suggestions": [],
+            "elapsed_ms": int((time.time() - t0) * 1000)}
+
+
+def _needs_ai_fallback(plan, question: str) -> bool:
+    return plan.confidence < 0.30 or (plan.intent == "help" and len(question.split()) > 4)
 
 
 def run_question(question: str, table_hint: str | None = None, scope_sel: list | None = None,
-                 session_id: str | None = None, force_intent: str | None = None) -> dict:
+                 session_id: str | None = None, force_intent: str | None = None, mode: str = "auto") -> dict:
     t0 = time.time()
     if model.pipe is None:
         model.load_or_train()
     sc = connmgr.scoped(scope_sel)
     if not sc.tables:
         loading = [s for s in connmgr.STATUS.values() if s.get("state") in ("loading", "queued")]
-        msg = ("Your data is still loading — try again in a few seconds." if loading else
-               "No data is selected for chat. Open **Connections** and add a connection or switch on **Use for chat**.")
-        return {"headline": msg, "insights": [], "kpis": [], "charts": [], "table": None, "notes": [], "suggestions": [],
-                "elapsed_ms": int((time.time() - t0) * 1000)}
+        return _empty("Your data is still loading — try again in a few seconds." if loading else
+                      "No data is selected for chat. Open **Connections** and add a connection or switch on **Use for chat**.", t0)
     sess = SESSIONS.setdefault(session_id, {}) if session_id else {}
+    history = list(sess.get("history", []))
+    if session_id:
+        sess["history"] = (history + [question])[-6:]
+    use_ai = llm.enabled() and mode != "engine" and not force_intent
+
+    if use_ai and mode == "ai":
+        out = _ai_chat_answer(question, sc, table_hint, scope_sel, history, t0)
+        if out:
+            return out
+
     ctx = {"last_plan": sess.get("last_plan"), "pinned_table": table_hint if table_hint in sc.tables else None}
     plan = parse(question, sc, ctx, force_intent=force_intent if force_intent in INTENTS else None)
+    ai_note = None
+    if use_ai and mode == "auto" and _needs_ai_fallback(plan, question):
+        try:
+            r = llm.route(question, sc, history)
+        except llm.AIError as e:
+            log.warning("AI fallback unavailable: %s", e)
+            r = None
+        if r and r["action"] == "chat":
+            out = _ai_chat_answer(question, sc, table_hint, scope_sel, history, t0)
+            if out:
+                return out
+        elif r and r["question"].strip().lower() != question.strip().lower():
+            plan2 = parse(r["question"], sc, ctx)
+            if plan2.confidence >= plan.confidence:
+                plan2.question = question
+                plan = plan2
+                ai_note = f"AI rephrased your question as “{r['question']}”."
     table = sc.get(plan.table) if plan.table else None
     try:
         result = run(plan, table, sc)
@@ -404,10 +441,12 @@ def run_question(question: str, table_hint: str | None = None, scope_sel: list |
     if session_id is not None and plan.intent not in ("help", "list_tables"):
         sess["last_plan"] = plan
     out = result.to_json()
-    out["notes"] = plan.notes + out["notes"]
+    out["notes"] = ([ai_note] if ai_note else []) + plan.notes + out["notes"]
     interp = plan.to_json()
     interp["intent_label"] = INTENT_LABELS.get(plan.intent, plan.intent)
     interp["alternatives"] = [{"intent": i, "label": INTENT_LABELS.get(i, i), "p": p} for i, p in plan.alternatives]
+    if ai_note:
+        interp["ai_rewrite"] = True
     if table is not None:
         interp["source"] = catalog.sources.get(table.source_id).name if table.source_id in catalog.sources else None
     out["interpretation"] = interp
@@ -423,12 +462,59 @@ def run_question(question: str, table_hint: str | None = None, scope_sel: list |
     return clean(out)
 
 
+def _ai_chat_answer(question: str, sc, table_hint, scope_sel, history: list, t0: float) -> dict | None:
+    """Open-ended answer from Qwen. Numbers come from the engine through the run_analysis tool."""
+    def tool(q: str) -> dict:
+        return run_question(q, table_hint, scope_sel, session_id=None, mode="engine")
+    try:
+        r = llm.ai_chat(question, sc, tool, history)
+    except llm.AIError as e:
+        log.warning("AI chat unavailable: %s", e)
+        return None
+    analyses = r["analyses"]
+    out = _empty("", t0)
+    out["ai_answer"] = r["answer"] or "I couldn't produce an answer. Try rephrasing the question."
+    out["ai_analyses"] = [{"question": q, "headline": res.get("headline", "")} for q, res in analyses]
+    visual = next((res for _, res in reversed(analyses) if res.get("charts") or res.get("table")), None)
+    if visual:
+        out["charts"] = (visual.get("charts") or [])[:2]
+        out["table"] = visual.get("table")
+        out["kpis"] = (visual.get("kpis") or [])[:4]
+        out["interpretation"] = None
+    out["suggestions"] = [q for q, _ in analyses][:3] or (visual or {}).get("suggestions", [])[:3]
+    out["ai"] = {"model": llm.model_name(), "mode": "chat"}
+    out["elapsed_ms"] = int((time.time() - t0) * 1000)
+    return clean(out)
+
+
 @app.post("/api/ask")
 def ask(r: AskReq):
     q = r.question.strip()
     if not q:
         raise HTTPException(400, "Empty question")
-    return run_question(q, r.table, r.scope, r.session_id, r.force_intent)
+    mode = r.mode if r.mode in ("auto", "ai", "engine") else "auto"
+    return run_question(q, r.table, r.scope, r.session_id, r.force_intent, mode)
+
+
+# ================================================================== optional AI layer (Qwen)
+@app.get("/api/ai/status")
+def ai_status(check: bool = False):
+    return llm.ping() if check else llm.status()
+
+
+class SummaryReq(BaseModel):
+    question: str
+    result: dict
+
+
+@app.post("/api/ai/summary")
+def ai_summary(r: SummaryReq):
+    if not llm.enabled():
+        raise HTTPException(400, "AI is not configured. Set QWEN_API_KEY.")
+    try:
+        return {"summary": llm.summarize(r.question, r.result), "model": llm.model_name()}
+    except llm.AIError as e:
+        raise HTTPException(502, str(e)) from e
 
 
 # ================================================================== pulse-style metrics
