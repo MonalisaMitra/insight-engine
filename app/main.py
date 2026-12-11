@@ -512,7 +512,7 @@ def ai_summary(r: SummaryReq):
     if not llm.enabled():
         raise HTTPException(400, "AI is not configured. Set AI_API_KEY.")
     try:
-        return {"summary": llm.summarize(r.question, r.result), "model": llm.model_name()}
+        return {**llm.business_insight(r.question, r.result), "model": llm.model_name()}
     except llm.AIError as e:
         raise HTTPException(502, str(e)) from e
 

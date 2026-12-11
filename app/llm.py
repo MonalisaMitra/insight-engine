@@ -28,6 +28,12 @@ import time
 
 import httpx
 
+try:  # read the project's .env (the API key lives there locally; on a host, set real environment variables)
+    from dotenv import load_dotenv
+    load_dotenv(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env"))
+except ImportError:  # pragma: no cover
+    pass
+
 log = logging.getLogger("insight-engine.ai")
 
 QWEN_BASE = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
@@ -74,6 +80,10 @@ def _explain(status: int, body: str) -> str:
     if status == 401 or "invalid api" in low or "invalidapikey" in low or "incorrect api key" in low or "unauthorized" in low:
         return (f"{who} rejected the API key (401) at {base_url()}. Check AI_API_KEY, and that AI_BASE_URL matches "
                 "the provider the key came from.")
+    if status == 402 or "usage credits" in low or "subscribe" in low:
+        return (f"{who} accepted the API key, but the account has no usage credits for '{model_name()}' (402). "
+                "Add credits or a plan at https://ollama.com/plans, then try again." if "ollama" in base_url() else
+                f"{who} accepted the API key, but the account has no credit for '{model_name()}' (402). Check billing.")
     if status == 404 or "model_not_found" in low or "model not exist" in low or "not found" in low:
         return f"{who} doesn't offer the model '{model_name()}' (404). Set AI_MODEL to a model your account can use."
     if status == 429:
@@ -188,21 +198,40 @@ def answer_facts(res: dict, max_rows: int = 15) -> dict:
     return facts
 
 
-# ------------------------------------------------------------------ 1. AI summaries
+# ------------------------------------------------------------------ 1. AI summaries + business insight
 SUMMARY_SYSTEM = (
-    "You are a senior business analyst. Write a short executive summary of an analysis result for a business user. "
-    "Rules: use ONLY the numbers given in the facts, copied exactly as written; never invent, estimate or recompute "
-    "figures; if the facts don't explain why something happened, don't guess. 2 to 4 sentences, plain English, no "
-    "headings, no bullet points. Lead with the most important finding, then the main driver or comparison, then one "
-    "practical thing to look at next. Use **bold** for at most two key figures.")
+    "You are a senior business analyst. Explain an analysis result to a business user and say what it means for the "
+    "business. Rules: use ONLY the numbers given in the facts, copied exactly as written; never invent, estimate or "
+    "recompute figures; if the facts don't explain why something happened, don't guess. Plain English, no jargon, "
+    "no headings. Name the segments, periods and values that matter.\n"
+    "Reply with JSON only:\n"
+    '{"summary": "2-4 sentence executive summary; lead with the most important finding; **bold** at most two key '
+    'figures", "recommendations": ["2-4 concrete actions the business could take"], '
+    '"risks": ["1-3 risks or watch-outs visible in the facts"], '
+    '"next_questions": ["2-3 short follow-up questions to ask of the data"]}')
 
 
-def summarize(question: str, res: dict) -> str:
+def _items(v, limit: int = 4) -> list[str]:
+    v = v if isinstance(v, list) else [v] if v else []
+    return [str(x).strip() for x in v if str(x).strip()][:limit]
+
+
+def business_insight(question: str, res: dict) -> dict:
+    """Executive summary plus recommended actions, risks and next questions, from the engine's computed facts."""
     facts = answer_facts(res)
     msg = chat([{"role": "system", "content": SUMMARY_SYSTEM},
                 {"role": "user", "content": f"Question: {question}\n\nFacts (JSON):\n{json.dumps(facts, default=str)[:9000]}"}],
-               temperature=0.3, max_tokens=320)
-    return (msg.get("content") or "").strip()
+               temperature=0.3, max_tokens=700, json_mode=True)
+    text = (msg.get("content") or "").strip()
+    data = parse_json(text)
+    if not data.get("summary"):  # the model ignored JSON mode: keep its text as the summary
+        return {"summary": text, "recommendations": [], "risks": [], "next_questions": []}
+    return {"summary": str(data["summary"]).strip(), "recommendations": _items(data.get("recommendations")),
+            "risks": _items(data.get("risks"), 3), "next_questions": _items(data.get("next_questions"), 3)}
+
+
+def summarize(question: str, res: dict) -> str:
+    return business_insight(question, res)["summary"]
 
 
 # ------------------------------------------------------------------ 2. fallback router

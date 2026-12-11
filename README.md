@@ -58,13 +58,28 @@ Insight Engine works without any LLM. If you set `AI_API_KEY`, `AI_BASE_URL` and
 
 | Feature | What it does |
 |---|---|
-| **AI summary** | After each answer, a short ✨ AI paragraph explains the result in plain English. The AI only sees the numbers the engine already calculated and is told never to invent figures. |
+| **AI business insight** | After each answer, a ✨ AI panel gives an executive summary, recommended actions, risks to watch and questions to ask next. The AI only sees the numbers the engine already calculated and is told never to invent figures. |
 | **AI fallback** | When the built-in model isn't confident, the AI rewrites the question into one the engine understands (shown as *AI rephrased your question as …*), or hands open-ended questions to AI chat. |
 | **✨ AI chat** | Click **✨ AI** next to *Ask* for open-ended questions ("what should I focus on this quarter?"). The AI calls the engine (`run_analysis`) to get real numbers, then explains them. *How I worked this out* lists the analyses it ran. |
 
 What the AI receives: table and column names, summary statistics, the most common category values, and analysis results. It doesn't receive raw tables. Keep this in mind for client data and data-residency rules.
 
+Ollama Cloud setup: put `OLLAMA_API_KEY=<your key>` in `.env` (local) or in your host's environment settings. `AI_BASE_URL` and `AI_MODEL` default to `https://ollama.com/v1` and `deepseek-v4.1-flash`. The Ollama account needs usage credits or a plan. Without them every call returns 402, and the app shows *AI insight unavailable* with the reason. Answers still work.
+
 `GET /api/ai/status?check=true` tests the key. `GET /api/health` shows the AI status too.
+
+## Deploy
+
+**Render:** `render.yaml` is a ready blueprint. Set `OLLAMA_API_KEY` in the Render dashboard.
+
+**Docker (any host):**
+
+```bash
+docker build -t insight-engine .
+docker run -p 8000:8000 --env-file .env -v ie-data:/app/data insight-engine   # → http://localhost:8000
+```
+
+The image contains no secrets. Pass keys at run time with `--env-file` or `-e OLLAMA_API_KEY=…`. Mount `/app/data`, or set `DATABASE_URL`, to keep connections, library and schedules across restarts.
 
 ## Configuration (environment variables)
 
@@ -76,7 +91,7 @@ What the AI receives: table and column names, summary statistics, the most commo
 | `IE_PUBLIC_URL` | Link to the app included in scheduled e-mails. |
 | `IE_ROW_LIMIT` | Max rows loaded per table (default 200,000). |
 | `IE_LOAD_DEMO` | `1` registers the demo database on first start. |
-| `AI_API_KEY` | Turns on the optional AI layer (also read from `OLLAMA_API_KEY`, `QWEN_API_KEY`, `DASHSCOPE_API_KEY`). |
+| `OLLAMA_API_KEY` / `AI_API_KEY` | Turns on the optional AI layer (also read from `QWEN_API_KEY`, `DASHSCOPE_API_KEY`). |
 | `AI_BASE_URL` | OpenAI-compatible endpoint: `https://ollama.com/v1` (Ollama Cloud) or `https://dashscope-intl.aliyuncs.com/compatible-mode/v1` (Qwen). |
 | `AI_MODEL` | e.g. `deepseek-v4.1-flash` on Ollama Cloud, `qwen-plus` on Qwen. |
 | `AI_ENABLED` | `0` switches the AI layer off without removing the key. |

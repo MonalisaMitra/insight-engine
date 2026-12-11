@@ -13,7 +13,7 @@ services:
         value: "1"
       - key: IE_SECRET_KEY          # encrypts saved credentials; keep it stable
         generateValue: true
-      - key: AI_API_KEY             # optional AI layer; set the value in the Render dashboard
+      - key: OLLAMA_API_KEY         # Ollama Cloud key: set the value in the Render dashboard (never commit it)
         sync: false
       - key: AI_BASE_URL            # Ollama Cloud; for Qwen use https://dashscope-intl.aliyuncs.com/compatible-mode/v1
         value: https://ollama.com/v1

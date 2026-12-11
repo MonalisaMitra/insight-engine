@@ -25,10 +25,20 @@ function mdBlock(text) {
 }
 const aiBadge = (model) => `<span class="ai-badge" title="Written by ${esc(model || "AI")}">✨ AI${model ? " · " + esc(model) : ""}</span>`;
 
-function setAiSummary(card, text, model) {
+function setAiSummary(card, text, model, extra = null) {
   let box = $(".ai-summary", card);
   if (!box) { box = document.createElement("div"); box.className = "ai-summary"; $(".headline", card).after(box); }
-  box.innerHTML = text === null ? `${aiBadge(model)}<span class="muted">Writing a summary…</span>` : `${aiBadge(model)}${mdBlock(text)}`;
+  if (text === null) { box.innerHTML = `${aiBadge(model)}<span class="muted">Writing a business insight…</span>`; return; }
+  const list = (title, items) => (items && items.length ? `<div class="ai-block"><div class="ai-sub">${title}</div><ul>${items.map((i) => `<li>${md(i)}</li>`).join("")}</ul></div>` : "");
+  const x = extra || {};
+  const grid = list("Recommended actions", x.recommendations) + list("Risks to watch", x.risks);
+  box.innerHTML = `${aiBadge(model)}${mdBlock(text)}${grid ? `<div class="ai-grid">${grid}</div>` : ""}${list("Questions to ask next", x.next_questions)}`;
+}
+function setAiError(card, message) {
+  let box = $(".ai-summary", card);
+  if (!box) { box = document.createElement("div"); box.className = "ai-summary"; $(".headline", card).after(box); }
+  box.classList.add("ai-error");
+  box.innerHTML = `${aiBadge()}<span class="muted">AI insight unavailable: ${esc(message)}</span>`;
 }
 
 const plain = (s) => String(s ?? "").replace(/\*\*/g, "").replace(/[▲▼■]/g, "");
@@ -71,7 +81,7 @@ function renderAnswerCard(res, question, opts = {}) {
       ((res.ai_analyses || []).length ? `<details class="ai-steps"><summary>How I worked this out (${res.ai_analyses.length} ${res.ai_analyses.length === 1 ? "analysis" : "analyses"})</summary><ul>${
         res.ai_analyses.map((a) => `<li><b>${esc(a.question)}</b> — ${md(a.headline)}</li>`).join("")}</ul></details>` : "");
     $(".headline", card).replaceWith(ai);
-  } else if (res.ai_summary) setAiSummary(card, res.ai_summary, res.ai_summary_model);
+  } else if (res.ai_summary) setAiSummary(card, res.ai_summary, res.ai_summary_model, res.ai_insight);
   $(".notes", card).innerHTML = (res.notes || []).map((n) => `<div>${md(n)}</div>`).join("");
   $(".filters", card).innerHTML = (res.filters_applied || []).map((f) => `<span>Filter: ${esc(f)}</span>`).join("");
   $(".kpis", card).innerHTML = (res.kpis || []).map((k) => `

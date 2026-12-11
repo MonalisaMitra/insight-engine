@@ -36,7 +36,11 @@ def fake_qwen(monkeypatch):
         if sysmsg.startswith("You route"):
             return {"content": json.dumps(script.get("route", {"action": "chat"}))}
         if sysmsg.startswith("You are a senior business analyst"):
-            return {"content": "Revenue is **up**. Focus on the West."}
+            if script.get("insight_text"):
+                return {"content": script["insight_text"]}
+            return {"content": json.dumps({"summary": "Revenue is **up**. Focus on the West.",
+                                           "recommendations": ["Grow the West."], "risks": ["West concentration."],
+                                           "next_questions": ["revenue by product in West"]})}
         if sysmsg.startswith("You are Insight Engine's AI analyst"):
             if kw.get("tools") and not any(m["role"] == "tool" for m in messages):
                 return {"content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {
@@ -109,3 +113,24 @@ def test_provider_settings(monkeypatch):
     monkeypatch.setenv("AI_BASE_URL", "https://ollama.com/v1/")
     monkeypatch.setenv("AI_MODEL", "deepseek-v4.1-flash")
     assert (llm.base_url(), llm.model_name(), llm.provider()) == ("https://ollama.com/v1", "deepseek-v4.1-flash", "Ollama Cloud")
+
+
+def test_business_insight_fields(client, fake_qwen):
+    calls, script = fake_qwen
+    res = client.post("/api/ask", json={"question": "revenue by region", "session_id": "bi", "mode": "engine"}).json()
+    r = client.post("/api/ai/summary", json={"question": "revenue by region", "result": res}).json()
+    assert r["summary"].startswith("Revenue is") and r["recommendations"] == ["Grow the West."]
+    assert r["risks"] == ["West concentration."] and r["next_questions"] and r["model"]
+    assert calls[-1]["json_mode"] is True
+    script["insight_text"] = "Plain text, not JSON."
+    r = client.post("/api/ai/summary", json={"question": "revenue by region", "result": res}).json()
+    assert r["summary"] == "Plain text, not JSON." and r["recommendations"] == []
+
+
+def test_ollama_cloud_defaults_and_no_credit_message(monkeypatch):
+    for k in ("AI_API_KEY", "QWEN_API_KEY", "DASHSCOPE_API_KEY", "AI_BASE_URL", "QWEN_BASE_URL", "AI_MODEL", "QWEN_MODEL"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("OLLAMA_API_KEY", "k")
+    assert llm.enabled() and llm.base_url() == "https://ollama.com/v1" and llm.model_name() == "deepseek-v4.1-flash"
+    msg = llm._explain(402, '{"error":{"message":"Add usage credits or subscribe"}}')
+    assert "no usage credits" in msg and "ollama.com/plans" in msg

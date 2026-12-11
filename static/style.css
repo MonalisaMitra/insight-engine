@@ -375,3 +375,10 @@ td.num, th.num { text-align: right; }
 .ai-answer li { margin: 3px 0; }
 .ai-steps { margin-top: 8px; font-size: 13px; color: var(--text-2); }
 .ai-steps summary { cursor: pointer; }
+
+/* AI business insight: actions, risks, next questions */
+.ai-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 8px; }
+.ai-sub { font-weight: 600; font-size: 13px; margin: 6px 0 2px; }
+.ai-block ul { margin: 2px 0 4px; font-size: 14px; }
+.ai-summary.ai-error { background: var(--surface-2); border-color: var(--border); font-size: 13px; }
+@media (max-width: 720px) { .ai-grid { grid-template-columns: 1fr; } }

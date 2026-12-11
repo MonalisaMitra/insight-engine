@@ -325,10 +325,14 @@ async function addAiSummary(res, question, card, chat, idx) {
   setAiSummary(card, null, aiInfo.model);
   try {
     const r = await post("/api/ai/summary", { question, result: slim(res) });
-    res.ai_summary = r.summary; res.ai_summary_model = r.model;
-    setAiSummary(card, r.summary, r.model);
-    if (chat && chat.messages[idx]) { chat.messages[idx].res.ai_summary = r.summary; chat.messages[idx].res.ai_summary_model = r.model; saveChats(); }
-  } catch (e) { $(".ai-summary", card)?.remove(); console.warn("AI summary:", e.message); }
+    const extra = { recommendations: r.recommendations || [], risks: r.risks || [], next_questions: r.next_questions || [] };
+    res.ai_summary = r.summary; res.ai_summary_model = r.model; res.ai_insight = extra;
+    setAiSummary(card, r.summary, r.model, extra);
+    if (chat && chat.messages[idx]) {
+      Object.assign(chat.messages[idx].res, { ai_summary: r.summary, ai_summary_model: r.model, ai_insight: extra });
+      saveChats();
+    }
+  } catch (e) { setAiError(card, e.message); console.warn("AI summary:", e.message); }
 }
 async function initAi() {
   try { aiInfo = await api("/api/ai/status"); } catch { aiInfo = { enabled: false }; }
