@@ -13,8 +13,11 @@ services:
         value: "1"
       - key: IE_SECRET_KEY          # encrypts saved credentials; keep it stable
         generateValue: true
-      - key: QWEN_API_KEY           # optional AI layer (Qwen); set the value in the Render dashboard
+      - key: AI_API_KEY             # optional AI layer; set the value in the Render dashboard
         sync: false
-      # - key: QWEN_MODEL           # default qwen-plus
+      - key: AI_BASE_URL            # Ollama Cloud; for Qwen use https://dashscope-intl.aliyuncs.com/compatible-mode/v1
+        value: https://ollama.com/v1
+      - key: AI_MODEL
+        value: deepseek-v4.1-flash
       # - key: DATABASE_URL         # a Postgres URL keeps connections/library/schedules across restarts
       # - key: SMTP_HOST            # + SMTP_PORT, SMTP_USER, SMTP_PASSWORD, SMTP_FROM to e-mail schedules

@@ -314,7 +314,7 @@ async function ask(question, forceIntent = null, replace = null) {
 }
 $("#composer").onsubmit = (e) => { e.preventDefault(); const q = $("#q").value; $("#q").value = ""; ask(q); };
 
-/* ---------------------------------------------------------------- optional AI layer (Qwen) */
+/* ---------------------------------------------------------------- optional AI layer (Ollama Cloud / Qwen) */
 let aiInfo = { enabled: false };
 let aiMode = false;
 try { aiMode = localStorage.getItem("ie_ai_mode") === "1"; } catch {}

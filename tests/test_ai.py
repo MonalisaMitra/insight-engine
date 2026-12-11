@@ -51,8 +51,8 @@ def fake_qwen(monkeypatch):
 
 
 def test_ai_off_without_key(client, monkeypatch):
-    monkeypatch.delenv("QWEN_API_KEY", raising=False)
-    monkeypatch.delenv("DASHSCOPE_API_KEY", raising=False)
+    for k in ("AI_API_KEY", "OLLAMA_API_KEY", "QWEN_API_KEY", "DASHSCOPE_API_KEY"):
+        monkeypatch.delenv(k, raising=False)
     assert client.get("/api/ai/status").json()["enabled"] is False
     r = client.post("/api/ask", json={"question": "total revenue", "session_id": "ai0", "mode": "ai"}).json()
     assert "ai_answer" not in r and r["headline"]          # falls back to the engine
@@ -100,3 +100,12 @@ def test_ai_error_falls_back_to_engine(client, monkeypatch):
     monkeypatch.setattr(llm, "chat", boom)
     r = client.post("/api/ask", json={"question": "total revenue", "session_id": "ai5", "mode": "ai"}).json()
     assert r["headline"] and "ai_answer" not in r
+
+
+def test_provider_settings(monkeypatch):
+    for k in ("AI_API_KEY", "OLLAMA_API_KEY", "QWEN_API_KEY", "DASHSCOPE_API_KEY", "AI_BASE_URL", "QWEN_BASE_URL", "AI_MODEL", "QWEN_MODEL"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("AI_API_KEY", "k")
+    monkeypatch.setenv("AI_BASE_URL", "https://ollama.com/v1/")
+    monkeypatch.setenv("AI_MODEL", "deepseek-v4.1-flash")
+    assert (llm.base_url(), llm.model_name(), llm.provider()) == ("https://ollama.com/v1", "deepseek-v4.1-flash", "Ollama Cloud")

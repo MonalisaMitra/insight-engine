@@ -1,4 +1,5 @@
-"""Optional AI layer (Qwen via Alibaba Model Studio / DashScope, OpenAI-compatible API).
+"""Optional AI layer. Works with any OpenAI-compatible chat API: Ollama Cloud (default when OLLAMA_API_KEY / AI_API_KEY
+is set with AI_BASE_URL=https://ollama.com/v1), Qwen (Alibaba Model Studio / DashScope), and others.
 
 Insight Engine still answers every question with its own models and calculations. When a Qwen API key is set,
 three extras switch on:
@@ -10,12 +11,12 @@ three extras switch on:
   3. AI chat       - open-ended questions about the data. Qwen can call the engine (`run_analysis`) to get real
                      numbers, so figures still come from your data, not from the model's memory.
 
-Environment variables
-  QWEN_API_KEY      (or DASHSCOPE_API_KEY)  turns the AI layer on
-  QWEN_MODEL        default qwen-plus       e.g. qwen-turbo, qwen-max, qwen3-max
-  QWEN_BASE_URL     default https://dashscope-intl.aliyuncs.com/compatible-mode/v1  (Singapore / international)
-                    mainland China accounts: https://dashscope.aliyuncs.com/compatible-mode/v1
-  AI_ENABLED        set to 0 to switch the AI layer off without removing the key
+Environment variables (the AI_* names win; QWEN_* / OLLAMA_* still work)
+  AI_API_KEY      or OLLAMA_API_KEY / QWEN_API_KEY / DASHSCOPE_API_KEY   turns the AI layer on
+  AI_BASE_URL     or QWEN_BASE_URL   e.g. https://ollama.com/v1 (Ollama Cloud)
+                                     https://dashscope-intl.aliyuncs.com/compatible-mode/v1 (Qwen, international)
+  AI_MODEL        or QWEN_MODEL      e.g. deepseek-v4.1-flash (Ollama Cloud), qwen-plus (Qwen)
+  AI_ENABLED      set to 0 to switch the AI layer off without removing the key
 """
 from __future__ import annotations
 
@@ -29,24 +30,36 @@ import httpx
 
 log = logging.getLogger("insight-engine.ai")
 
-DEFAULT_BASE = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
-DEFAULT_MODEL = "qwen-plus"
+QWEN_BASE = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
+OLLAMA_BASE = "https://ollama.com/v1"
+
+
+def _env(*names: str) -> str:
+    return next((os.environ[n].strip() for n in names if os.environ.get(n, "").strip()), "")
 
 
 def _key() -> str:
-    return (os.environ.get("QWEN_API_KEY") or os.environ.get("DASHSCOPE_API_KEY") or "").strip()
+    return _env("AI_API_KEY", "OLLAMA_API_KEY", "QWEN_API_KEY", "DASHSCOPE_API_KEY")
 
 
 def enabled() -> bool:
     return bool(_key()) and os.environ.get("AI_ENABLED", "1").strip().lower() not in ("0", "false", "no", "off")
 
 
-def model_name() -> str:
-    return (os.environ.get("QWEN_MODEL") or DEFAULT_MODEL).strip()
-
-
 def base_url() -> str:
-    return (os.environ.get("QWEN_BASE_URL") or DEFAULT_BASE).strip().rstrip("/")
+    url = _env("AI_BASE_URL", "QWEN_BASE_URL")
+    if not url:
+        url = OLLAMA_BASE if _env("OLLAMA_API_KEY") and not _env("AI_API_KEY") else QWEN_BASE
+    return url.rstrip("/")
+
+
+def model_name() -> str:
+    return _env("AI_MODEL", "QWEN_MODEL") or ("deepseek-v4.1-flash" if "ollama.com" in base_url() else "qwen-plus")
+
+
+def provider() -> str:
+    u = base_url()
+    return "Ollama Cloud" if "ollama" in u else "Qwen" if "dashscope" in u else "the AI provider"
 
 
 STATUS: dict = {"checked": False, "ok": None, "error": None}
@@ -57,25 +70,24 @@ class AIError(RuntimeError):
 
 
 def _explain(status: int, body: str) -> str:
-    low = body.lower()
-    if status == 401 or "invalid api" in low or "invalidapikey" in low or "incorrect api key" in low:
-        return ("Qwen rejected the API key (401). Check QWEN_API_KEY. Keys for the international (Singapore) region "
-                "only work with QWEN_BASE_URL=https://dashscope-intl.aliyuncs.com/compatible-mode/v1, and mainland-China "
-                "keys only with https://dashscope.aliyuncs.com/compatible-mode/v1.")
-    if status == 404 or "model_not_found" in low or "model not exist" in low:
-        return f"Qwen doesn't offer the model '{model_name()}' on this account/region. Set QWEN_MODEL (e.g. qwen-plus)."
+    low, who = body.lower(), provider()
+    if status == 401 or "invalid api" in low or "invalidapikey" in low or "incorrect api key" in low or "unauthorized" in low:
+        return (f"{who} rejected the API key (401) at {base_url()}. Check AI_API_KEY, and that AI_BASE_URL matches "
+                "the provider the key came from.")
+    if status == 404 or "model_not_found" in low or "model not exist" in low or "not found" in low:
+        return f"{who} doesn't offer the model '{model_name()}' (404). Set AI_MODEL to a model your account can use."
     if status == 429:
-        return "Qwen rate limit or free quota reached (429). Try again shortly or check your Model Studio quota."
+        return f"{who} rate limit or usage quota reached (429). Try again shortly or check your plan's limits."
     if status == 403:
-        return "Qwen refused the request (403): the model may not be activated for this account. Check Model Studio."
-    return f"Qwen returned HTTP {status}: {body[:300]}"
+        return f"{who} refused the request (403): this model may need a paid plan or isn't enabled for the account."
+    return f"{who} returned HTTP {status}: {body[:300]}"
 
 
 def chat(messages: list[dict], *, tools: list | None = None, temperature: float = 0.2, max_tokens: int = 900,
          json_mode: bool = False, timeout: float = 60) -> dict:
     """One call to the chat-completions endpoint. Returns the assistant message dict."""
     if not enabled():
-        raise AIError("AI is not configured. Set QWEN_API_KEY.")
+        raise AIError("AI is not configured. Set AI_API_KEY.")
     body: dict = {"model": model_name(), "messages": messages, "temperature": temperature, "max_tokens": max_tokens}
     if tools:
         body["tools"] = tools
@@ -83,11 +95,11 @@ def chat(messages: list[dict], *, tools: list | None = None, temperature: float 
         body["response_format"] = {"type": "json_object"}
     headers = {"Authorization": f"Bearer {_key()}", "Content-Type": "application/json"}
     last = None
-    for attempt in range(2):
+    for attempt in range(3):
         try:
             r = httpx.post(f"{base_url()}/chat/completions", headers=headers, json=body, timeout=timeout)
         except httpx.HTTPError as e:
-            last = AIError(f"Couldn't reach Qwen at {base_url()}: {e}")
+            last = AIError(f"Couldn't reach {provider()} at {base_url()}: {e}")
             time.sleep(1.5)
             continue
         if r.status_code == 200:
@@ -95,6 +107,10 @@ def chat(messages: list[dict], *, tools: list | None = None, temperature: float 
             STATUS.update(checked=True, ok=True, error=None)
             return data["choices"][0]["message"]
         last = AIError(_explain(r.status_code, r.text))
+        if r.status_code in (400, 422) and ("response_format" in body or "tools" in body):
+            # some models/providers don't support JSON mode or tool calling: retry without them
+            body.pop("response_format", None) if "response_format" in body else body.pop("tools", None)
+            continue
         if r.status_code not in (429, 500, 502, 503, 504):
             break
         time.sleep(2)
@@ -108,16 +124,16 @@ def ping() -> dict:
         STATUS.update(checked=True, ok=None, error=None)
         return status()
     try:
-        chat([{"role": "user", "content": "Reply with the word OK."}], max_tokens=5, timeout=30)
-        log.info("AI layer ready: %s via %s", model_name(), base_url())
+        chat([{"role": "user", "content": "Reply with the word OK."}], max_tokens=20, timeout=60)
+        log.info("AI layer ready: %s via %s (%s)", model_name(), provider(), base_url())
     except AIError as e:
         log.warning("AI layer not working: %s", e)
     return status()
 
 
 def status() -> dict:
-    return {"enabled": enabled(), "model": model_name() if enabled() else None, "ok": STATUS["ok"],
-            "error": STATUS["error"]}
+    return {"enabled": enabled(), "model": model_name() if enabled() else None,
+            "provider": provider() if enabled() else None, "ok": STATUS["ok"], "error": STATUS["error"]}
 
 
 def parse_json(text: str) -> dict:

@@ -23,7 +23,7 @@ function mdBlock(text) {
   close();
   return out.join("");
 }
-const aiBadge = (model) => `<span class="ai-badge" title="Written by ${esc(model || "Qwen")}">✨ AI${model ? " · " + esc(model) : ""}</span>`;
+const aiBadge = (model) => `<span class="ai-badge" title="Written by ${esc(model || "AI")}">✨ AI${model ? " · " + esc(model) : ""}</span>`;
 
 function setAiSummary(card, text, model) {
   let box = $(".ai-summary", card);

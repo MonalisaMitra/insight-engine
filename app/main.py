@@ -463,7 +463,7 @@ def run_question(question: str, table_hint: str | None = None, scope_sel: list |
 
 
 def _ai_chat_answer(question: str, sc, table_hint, scope_sel, history: list, t0: float) -> dict | None:
-    """Open-ended answer from Qwen. Numbers come from the engine through the run_analysis tool."""
+    """Open-ended answer from the AI model. Numbers come from the engine through the run_analysis tool."""
     def tool(q: str) -> dict:
         return run_question(q, table_hint, scope_sel, session_id=None, mode="engine")
     try:
@@ -496,7 +496,7 @@ def ask(r: AskReq):
     return run_question(q, r.table, r.scope, r.session_id, r.force_intent, mode)
 
 
-# ================================================================== optional AI layer (Qwen)
+# ================================================================== optional AI layer (Ollama Cloud / Qwen / any OpenAI-compatible API)
 @app.get("/api/ai/status")
 def ai_status(check: bool = False):
     return llm.ping() if check else llm.status()
@@ -510,7 +510,7 @@ class SummaryReq(BaseModel):
 @app.post("/api/ai/summary")
 def ai_summary(r: SummaryReq):
     if not llm.enabled():
-        raise HTTPException(400, "AI is not configured. Set QWEN_API_KEY.")
+        raise HTTPException(400, "AI is not configured. Set AI_API_KEY.")
     try:
         return {"summary": llm.summarize(r.question, r.result), "model": llm.model_name()}
     except llm.AIError as e:
