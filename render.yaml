@@ -13,11 +13,9 @@ services:
         value: "1"
       - key: IE_SECRET_KEY          # encrypts saved credentials; keep it stable
         generateValue: true
-      - key: OLLAMA_API_KEY         # Ollama Cloud key: set the value in the Render dashboard (never commit it)
-        sync: false
-      - key: AI_BASE_URL            # Ollama Cloud; for Qwen use https://dashscope-intl.aliyuncs.com/compatible-mode/v1
-        value: https://ollama.com/v1
-      - key: AI_MODEL
-        value: deepseek-v4.1-flash
+      # Optional AI: free, local Ollama only. Render can't reach "localhost" on your computer, so either leave AI
+      # off here (the app works without it) or expose your computer's Ollama with a tunnel and put its URL here:
+      # - key: AI_BASE_URL          # e.g. https://<your-tunnel>.trycloudflare.com/v1
+      # - key: AI_MODEL             # e.g. qwen3:4b
       # - key: DATABASE_URL         # a Postgres URL keeps connections/library/schedules across restarts
       # - key: SMTP_HOST            # + SMTP_PORT, SMTP_USER, SMTP_PASSWORD, SMTP_FROM to e-mail schedules

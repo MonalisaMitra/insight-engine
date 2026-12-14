@@ -175,7 +175,13 @@ function slim(res) {
 const current = () => chats.find((c) => c.id === currentId);
 function newChat() {
   const empty = chats.find((c) => !c.messages.length);
-  if (empty) { openChat(empty.id); return; }
+  if (empty) {   // reuse the unused chat, and move it to the top so it reads as the newest
+    chats = [empty, ...chats.filter((c) => c !== empty)];
+    empty.created = empty.updated = Date.now();
+    saveChats();
+    openChat(empty.id);
+    return;
+  }
   const c = { id: uid(), title: "New chat", created: Date.now(), updated: Date.now(), messages: [] };
   chats.unshift(c);
   saveChats();
@@ -1087,7 +1093,7 @@ async function refreshModel() {
   initAi();
   refreshScope();
   await loadSources();
-  if (chats.length && chats[0].messages.length) openChat(chats[0].id); else newChat();
+  newChat();   // every page load starts a fresh chat; earlier chats stay in the sidebar (an unused empty chat is reused)
   // after a restart the data loads in the background; refresh the sidebar until it's ready
   let tries = 0;
   const poll = setInterval(async () => {

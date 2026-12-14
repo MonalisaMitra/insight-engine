@@ -119,11 +119,18 @@ def fallbacks() -> list[str]:
     return _split(_env("AI_MODEL_FALLBACKS") or (OLLAMA_DEFAULTS["fallbacks"] if _is_ollama() else ""))
 
 
+def is_cloud_model(name: str) -> bool:
+    """Ollama's paid cloud models, which a local Ollama can also proxy (e.g. gpt-oss:120b-cloud, kimi-k2.6:cloud)."""
+    n = (name or "").lower()
+    return n.endswith(":cloud") or n.endswith("-cloud")
+
+
 def candidates(task: str = "chat", model: str | None = None) -> list[str]:
-    """Models to try, in order: the user's pick (if any), the task's model, the chat model, then the fallbacks."""
+    """Models to try, in order: the user's pick (if any), the task's model, the chat model, then the fallbacks.
+    With a local Ollama, cloud models are never used (they need paid credits)."""
     out = []
     for m in [model, task_model(task), model_name(), *fallbacks()]:
-        if m and m not in out:
+        if m and m not in out and not (is_local() and is_cloud_model(m)):
             out.append(m)
     return out
 
@@ -276,6 +283,8 @@ def list_models(refresh: bool = False) -> list[dict]:
         r = httpx.get(f"{base_url()}/models", headers=headers, timeout=20)
         r.raise_for_status()
         ids = sorted({m["id"].removeprefix("models/") for m in r.json().get("data", []) if m.get("id")})
+        if is_local():   # only models running on this computer, not Ollama's paid cloud models
+            ids = [i for i in ids if not is_cloud_model(i)]
     except (httpx.HTTPError, ValueError, KeyError) as e:
         log.info("Couldn't read the model catalog (%s); using the configured models", e)
         ids = []

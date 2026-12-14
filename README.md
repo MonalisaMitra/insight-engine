@@ -70,7 +70,7 @@ Ollama Cloud setup: put `OLLAMA_API_KEY=<your key>` in `.env` (local) or in your
 
 ## Deploy
 
-**Free: Ollama on your own computer.** Install Ollama, run `ollama pull qwen3:4b`, and set `AI_BASE_URL=http://localhost:11434/v1` (no key needed; `AI_MODEL` defaults to `qwen3:4b` and is used for every job). Runs only while your computer and Ollama are on. A hosted copy (Render) can't reach `localhost`; it needs a tunnel to your computer or a paid/free cloud key.
+**Recommended: free, local Ollama.** Install Ollama, run `ollama pull qwen3:4b`, and set `AI_BASE_URL=http://localhost:11434/v1` (already in `.env.example`; no key needed; `AI_MODEL` defaults to `qwen3:4b` and is used for every job). The model picker lists the models on your computer, and Ollama's paid `:cloud` models are never used. It runs only while your computer and Ollama are on. A hosted copy (Render) can't reach `localhost`: leave AI off there, or expose your Ollama with a tunnel (e.g. `cloudflared tunnel --url http://localhost:11434`) and set `AI_BASE_URL` to the tunnel URL + `/v1`.
 
 **Free alternative: Google Gemini.** Set only `GEMINI_API_KEY` (from Google AI Studio). The app uses Gemini's OpenAI-compatible endpoint (`https://generativelanguage.googleapis.com/v1beta/openai`) and `gemini-3.8-flash` for every job. If `AI_API_KEY`/`OLLAMA_API_KEY` are also set, remove them or set `AI_BASE_URL` and `AI_MODEL` yourself.
 

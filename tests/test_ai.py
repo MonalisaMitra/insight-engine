@@ -266,3 +266,21 @@ def test_free_local_ollama_needs_no_key(monkeypatch):
     assert llm.model_name() == "qwen3:4b" and llm.task_model("deep") == "qwen3:4b" and llm.fallbacks() == []
     monkeypatch.setenv("AI_MODEL", "llama3.2:3b")
     assert all(llm.task_model(t) == "llama3.2:3b" for t in llm.TASKS)
+
+
+def test_local_ollama_never_uses_cloud_models(client, monkeypatch):
+    for k in AI_VARS:
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("AI_BASE_URL", "http://localhost:11434/v1")
+    monkeypatch.setenv("AI_MODEL", "qwen3:4b")
+    monkeypatch.setenv("AI_MODEL_FALLBACKS", "kimi-k2.6:cloud,gpt-oss:120b-cloud,llama3.2:3b")
+    assert llm.candidates("chat", model="glm-5:cloud") == ["qwen3:4b", "llama3.2:3b"]
+
+    class R:
+        def raise_for_status(self): pass
+        def json(self): return {"data": [{"id": "qwen3:4b"}, {"id": "kimi-k2.6:cloud"}, {"id": "llama3.2:3b"}]}
+    monkeypatch.setattr(llm.httpx, "get", lambda *a, **k: R())
+    monkeypatch.setattr(llm.httpx, "post", lambda *a, **k: type("S", (), {"json": lambda self: {"capabilities": ["tools"]}})())
+    llm._CATALOG.update(at=0, models=[])
+    ids = [m["id"] for m in client.get("/api/ai/models?refresh=true").json()["models"]]
+    assert ids == ["llama3.2:3b", "qwen3:4b"]
