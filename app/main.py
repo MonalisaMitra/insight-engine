@@ -379,7 +379,8 @@ class AskReq(BaseModel):
     table: str | None = None
     force_intent: str | None = None
     scope: list[str] | None = None
-    mode: str = "auto"          # auto: engine, with AI fallback when unsure · ai: AI chat · engine: never use AI
+    mode: str = "auto"          # auto: engine + AI fallback when unsure · ai: AI chat · deep: AI deep analysis · engine: no AI
+    ai_model: str | None = None  # a model picked in the app; empty = the best model for each task
 
 
 def _empty(msg: str, t0: float) -> dict:
@@ -392,7 +393,8 @@ def _needs_ai_fallback(plan, question: str) -> bool:
 
 
 def run_question(question: str, table_hint: str | None = None, scope_sel: list | None = None,
-                 session_id: str | None = None, force_intent: str | None = None, mode: str = "auto") -> dict:
+                 session_id: str | None = None, force_intent: str | None = None, mode: str = "auto",
+                 ai_model: str | None = None) -> dict:
     t0 = time.time()
     if model.pipe is None:
         model.load_or_train()
@@ -407,8 +409,8 @@ def run_question(question: str, table_hint: str | None = None, scope_sel: list |
         sess["history"] = (history + [question])[-6:]
     use_ai = llm.enabled() and mode != "engine" and not force_intent
 
-    if use_ai and mode == "ai":
-        out = _ai_chat_answer(question, sc, table_hint, scope_sel, history, t0)
+    if use_ai and mode in ("ai", "deep"):
+        out = _ai_chat_answer(question, sc, table_hint, scope_sel, history, t0, ai_model, deep=mode == "deep")
         if out:
             return out
 
@@ -422,7 +424,7 @@ def run_question(question: str, table_hint: str | None = None, scope_sel: list |
             log.warning("AI fallback unavailable: %s", e)
             r = None
         if r and r["action"] == "chat":
-            out = _ai_chat_answer(question, sc, table_hint, scope_sel, history, t0)
+            out = _ai_chat_answer(question, sc, table_hint, scope_sel, history, t0, ai_model)
             if out:
                 return out
         elif r and r["question"].strip().lower() != question.strip().lower():
@@ -462,12 +464,13 @@ def run_question(question: str, table_hint: str | None = None, scope_sel: list |
     return clean(out)
 
 
-def _ai_chat_answer(question: str, sc, table_hint, scope_sel, history: list, t0: float) -> dict | None:
+def _ai_chat_answer(question: str, sc, table_hint, scope_sel, history: list, t0: float,
+                    ai_model: str | None = None, deep: bool = False) -> dict | None:
     """Open-ended answer from the AI model. Numbers come from the engine through the run_analysis tool."""
     def tool(q: str) -> dict:
         return run_question(q, table_hint, scope_sel, session_id=None, mode="engine")
     try:
-        r = llm.ai_chat(question, sc, tool, history)
+        r = llm.ai_chat(question, sc, tool, history, model=llm.allowed_model(ai_model), deep=deep)
     except llm.AIError as e:
         log.warning("AI chat unavailable: %s", e)
         return None
@@ -482,7 +485,7 @@ def _ai_chat_answer(question: str, sc, table_hint, scope_sel, history: list, t0:
         out["kpis"] = (visual.get("kpis") or [])[:4]
         out["interpretation"] = None
     out["suggestions"] = [q for q, _ in analyses][:3] or (visual or {}).get("suggestions", [])[:3]
-    out["ai"] = {"model": llm.model_name(), "mode": "chat"}
+    out["ai"] = {"model": r.get("model") or llm.model_name(), "mode": "deep" if deep else "chat"}
     out["elapsed_ms"] = int((time.time() - t0) * 1000)
     return clean(out)
 
@@ -492,8 +495,8 @@ def ask(r: AskReq):
     q = r.question.strip()
     if not q:
         raise HTTPException(400, "Empty question")
-    mode = r.mode if r.mode in ("auto", "ai", "engine") else "auto"
-    return run_question(q, r.table, r.scope, r.session_id, r.force_intent, mode)
+    mode = r.mode if r.mode in ("auto", "ai", "deep", "engine") else "auto"
+    return run_question(q, r.table, r.scope, r.session_id, r.force_intent, mode, r.ai_model)
 
 
 # ================================================================== optional AI layer (Ollama Cloud / Qwen / any OpenAI-compatible API)
@@ -502,9 +505,19 @@ def ai_status(check: bool = False):
     return llm.ping() if check else llm.status()
 
 
+@app.get("/api/ai/models")
+def ai_models(refresh: bool = False):
+    """Models the AI provider offers (with tool-calling / reasoning / vision flags) and which one each task uses."""
+    if not llm.enabled():
+        return {"enabled": False, "models": [], "tasks": {}}
+    return {"enabled": True, "provider": llm.provider(), "models": llm.list_models(refresh),
+            "tasks": {t: llm.task_model(t) for t in llm.TASKS}, "fallbacks": llm.fallbacks()}
+
+
 class SummaryReq(BaseModel):
     question: str
     result: dict
+    ai_model: str | None = None
 
 
 @app.post("/api/ai/summary")
@@ -512,7 +525,7 @@ def ai_summary(r: SummaryReq):
     if not llm.enabled():
         raise HTTPException(400, "AI is not configured. Set AI_API_KEY.")
     try:
-        return {**llm.business_insight(r.question, r.result), "model": llm.model_name()}
+        return llm.business_insight(r.question, r.result, model=llm.allowed_model(r.ai_model))
     except llm.AIError as e:
         raise HTTPException(502, str(e)) from e
 

@@ -293,8 +293,8 @@ async function ask(question, forceIntent = null, replace = null) {
   replace ? replace.el.replaceWith(typing) : thread.appendChild(typing);
   typing.scrollIntoView({ behavior: "smooth", block: "end" });
   try {
-    const mode = forceIntent ? "auto" : aiMode ? "ai" : "auto";
-    const res = await post("/api/ask", { question, session_id: chat.id, table: pinnedTable || null, force_intent: forceIntent, mode });
+    const mode = forceIntent ? "auto" : aiPick === DEEP ? "deep" : aiMode ? "ai" : "auto";
+    const res = await post("/api/ask", { question, session_id: chat.id, table: pinnedTable || null, force_intent: forceIntent, mode, ai_model: pickedModel() });
     let idx;
     if (replace) { idx = replace.idx; chat.messages[idx] = { q: question, res: slim(res), t: Date.now() }; }
     else { chat.messages.push({ q: question, res: slim(res), t: Date.now() }); idx = chat.messages.length - 1; }
@@ -317,14 +317,17 @@ $("#composer").onsubmit = (e) => { e.preventDefault(); const q = $("#q").value; 
 /* ---------------------------------------------------------------- optional AI layer (Ollama Cloud / Qwen) */
 let aiInfo = { enabled: false };
 let aiMode = false;
-try { aiMode = localStorage.getItem("ie_ai_mode") === "1"; } catch {}
+const DEEP = "__deep__";
+let aiPick = "";   // "" = best model for each task · DEEP = deep analysis · otherwise a model name
+try { aiMode = localStorage.getItem("ie_ai_mode") === "1"; aiPick = localStorage.getItem("ie_ai_model") || ""; } catch {}
+const pickedModel = () => (aiPick && aiPick !== DEEP ? aiPick : null);
 const SKIP_SUMMARY = ["help", "list_tables", "describe", "show_rows"];
 async function addAiSummary(res, question, card, chat, idx) {
   if (!aiInfo.enabled || res.ai_answer || res.ai_summary || !res.headline || !res.interpretation) return;
   if (SKIP_SUMMARY.includes(res.interpretation.intent)) return;
   setAiSummary(card, null, aiInfo.model);
   try {
-    const r = await post("/api/ai/summary", { question, result: slim(res) });
+    const r = await post("/api/ai/summary", { question, result: slim(res), ai_model: pickedModel() });
     const extra = { recommendations: r.recommendations || [], risks: r.risks || [], next_questions: r.next_questions || [] };
     res.ai_summary = r.summary; res.ai_summary_model = r.model; res.ai_insight = extra;
     setAiSummary(card, r.summary, r.model, extra);
@@ -348,6 +351,37 @@ async function initAi() {
   };
   btn.onclick = () => { aiMode = !aiMode; try { localStorage.setItem("ie_ai_mode", aiMode ? "1" : "0"); } catch {} paint(); $("#q").focus(); };
   paint();
+  initModelPicker(paint);
+}
+
+/* model picker: Auto (best model per task), Deep analysis, or one model for everything */
+async function initModelPicker(paint) {
+  const sel = $("#aiModel");
+  if (!sel) return;
+  const tasks = aiInfo.models || {};
+  const fill = (models) => {
+    const tag = (m) => [m.tools === false ? "no tools" : "", m.thinking ? "reasoning" : "", m.vision ? "vision" : ""].filter(Boolean).join(", ");
+    const usable = models.filter((m) => m.tools !== false);
+    sel.innerHTML =
+      `<option value="">Auto · best model per task</option>` +
+      `<option value="${DEEP}">🧠 Deep analysis${tasks.deep ? " · " + esc(tasks.deep) : ""}</option>` +
+      (usable.length ? `<optgroup label="Use one model for everything">${usable.map((m) =>
+        `<option value="${esc(m.id)}">${esc(m.id)}${tag(m) ? " — " + tag(m) : ""}</option>`).join("")}</optgroup>` : "");
+    if (aiPick && ![...sel.options].some((o) => o.value === aiPick)) aiPick = "";
+    sel.value = aiPick;
+  };
+  fill([]);
+  sel.classList.remove("hidden");
+  sel.title = `Auto uses: ${Object.entries(tasks).map(([t, m]) => `${t} → ${m}`).join(" · ")}`;
+  sel.onchange = () => {
+    aiPick = sel.value;
+    try { localStorage.setItem("ie_ai_model", aiPick); } catch {}
+    if (aiPick === DEEP) $("#q").placeholder = "Ask for a thorough analysis, e.g. how is the business doing and what should we do next?";
+    else paint();
+    $("#q").focus();
+  };
+  if (aiPick === DEEP) sel.onchange();
+  try { fill((await api("/api/ai/models")).models || []); } catch { /* keep Auto + Deep */ }
 }
 
 /* ---------------------------------------------------------------- answer + action bar */

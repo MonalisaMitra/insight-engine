@@ -63,6 +63,53 @@ def model_name() -> str:
     return _env("AI_MODEL", "QWEN_MODEL") or ("deepseek-v4.1-flash" if "ollama.com" in base_url() else "qwen-plus")
 
 
+# ---------------------------------------------------------------- models per task
+# Each job uses the model that suits it; if a model is unavailable the next one in its list is tried.
+#   fast    - routing unclear questions, start-up check          (small, quick, cheap)
+#   insight - the business-insight panel under every answer      (good writer)
+#   chat    - ✨ AI chat with tool calling                        (reliable tool use)
+#   deep    - 🧠 Deep analysis: more analyses, deeper reasoning   (strongest reasoning model)
+OLLAMA_DEFAULTS = {"fast": "gpt-oss:20b", "deep": "kimi-k2.6", "fallbacks": "deepseek-v4-flash,gpt-oss:20b,glm-5"}
+TASKS = ("fast", "insight", "chat", "deep")
+
+
+def _is_ollama() -> bool:
+    return "ollama" in base_url()
+
+
+def _split(v: str) -> list[str]:
+    return [x.strip() for x in (v or "").split(",") if x.strip()]
+
+
+def task_model(task: str) -> str:
+    """The first-choice model for a task."""
+    chat_model = model_name()
+    if task == "fast":
+        return _env("AI_MODEL_FAST") or (OLLAMA_DEFAULTS["fast"] if _is_ollama() else chat_model)
+    if task == "insight":
+        return _env("AI_MODEL_INSIGHT") or chat_model
+    if task == "deep":
+        return _env("AI_MODEL_DEEP") or (OLLAMA_DEFAULTS["deep"] if _is_ollama() else chat_model)
+    return chat_model
+
+
+def fallbacks() -> list[str]:
+    return _split(_env("AI_MODEL_FALLBACKS") or (OLLAMA_DEFAULTS["fallbacks"] if _is_ollama() else ""))
+
+
+def candidates(task: str = "chat", model: str | None = None) -> list[str]:
+    """Models to try, in order: the user's pick (if any), the task's model, the chat model, then the fallbacks."""
+    out = []
+    for m in [model, task_model(task), model_name(), *fallbacks()]:
+        if m and m not in out:
+            out.append(m)
+    return out
+
+
+def configured_models() -> list[str]:
+    return candidates("chat") + [m for m in (task_model(t) for t in TASKS) if m not in candidates("chat")]
+
+
 def provider() -> str:
     u = base_url()
     return "Ollama Cloud" if "ollama" in u else "Qwen" if "dashscope" in u else "the AI provider"
@@ -72,20 +119,27 @@ STATUS: dict = {"checked": False, "ok": None, "error": None}
 
 
 class AIError(RuntimeError):
-    pass
+    def __init__(self, message: str, status: int | None = None, model: str | None = None):
+        super().__init__(message)
+        self.status, self.model = status, model
 
 
-def _explain(status: int, body: str) -> str:
+# These errors are about the account or the request, not one model: trying another model won't help.
+ACCOUNT_ERRORS = (401, 402, 403, 429)
+
+
+def _explain(status: int, body: str, model: str | None = None) -> str:
+    model = model or model_name()
     low, who = body.lower(), provider()
     if status == 401 or "invalid api" in low or "invalidapikey" in low or "incorrect api key" in low or "unauthorized" in low:
         return (f"{who} rejected the API key (401) at {base_url()}. Check AI_API_KEY, and that AI_BASE_URL matches "
                 "the provider the key came from.")
     if status == 402 or "usage credits" in low or "subscribe" in low:
-        return (f"{who} accepted the API key, but the account has no usage credits for '{model_name()}' (402). "
+        return (f"{who} accepted the API key, but the account has no usage credits for '{model}' (402). "
                 "Add credits or a plan at https://ollama.com/plans, then try again." if "ollama" in base_url() else
-                f"{who} accepted the API key, but the account has no credit for '{model_name()}' (402). Check billing.")
+                f"{who} accepted the API key, but the account has no credit for '{model}' (402). Check billing.")
     if status == 404 or "model_not_found" in low or "model not exist" in low or "not found" in low:
-        return f"{who} doesn't offer the model '{model_name()}' (404). Set AI_MODEL to a model your account can use."
+        return f"{who} doesn't offer the model '{model}' (404). Check the model name, or pick another model."
     if status == 429:
         return f"{who} rate limit or usage quota reached (429). Try again shortly or check your plan's limits."
     if status == 403:
@@ -93,12 +147,9 @@ def _explain(status: int, body: str) -> str:
     return f"{who} returned HTTP {status}: {body[:300]}"
 
 
-def chat(messages: list[dict], *, tools: list | None = None, temperature: float = 0.2, max_tokens: int = 900,
-         json_mode: bool = False, timeout: float = 60) -> dict:
-    """One call to the chat-completions endpoint. Returns the assistant message dict."""
-    if not enabled():
-        raise AIError("AI is not configured. Set AI_API_KEY.")
-    body: dict = {"model": model_name(), "messages": messages, "temperature": temperature, "max_tokens": max_tokens}
+def _call(model: str, messages: list[dict], tools, temperature, max_tokens, json_mode, timeout) -> dict:
+    """One model, with retries for transient errors and for models without JSON mode / tool calling."""
+    body: dict = {"model": model, "messages": messages, "temperature": temperature, "max_tokens": max_tokens}
     if tools:
         body["tools"] = tools
     if json_mode:
@@ -109,21 +160,45 @@ def chat(messages: list[dict], *, tools: list | None = None, temperature: float 
         try:
             r = httpx.post(f"{base_url()}/chat/completions", headers=headers, json=body, timeout=timeout)
         except httpx.HTTPError as e:
-            last = AIError(f"Couldn't reach {provider()} at {base_url()}: {e}")
+            last = AIError(f"Couldn't reach {provider()} at {base_url()} with '{model}': {e}", None, model)
             time.sleep(1.5)
             continue
         if r.status_code == 200:
-            data = r.json()
-            STATUS.update(checked=True, ok=True, error=None)
-            return data["choices"][0]["message"]
-        last = AIError(_explain(r.status_code, r.text))
+            msg = r.json()["choices"][0]["message"]
+            msg["_model"] = model
+            return msg
+        last = AIError(_explain(r.status_code, r.text, model), r.status_code, model)
         if r.status_code in (400, 422) and ("response_format" in body or "tools" in body):
-            # some models/providers don't support JSON mode or tool calling: retry without them
+            # some models don't support JSON mode or tool calling: retry without them
             body.pop("response_format", None) if "response_format" in body else body.pop("tools", None)
             continue
-        if r.status_code not in (429, 500, 502, 503, 504):
+        if r.status_code not in (500, 502, 503, 504):
             break
         time.sleep(2)
+    raise last
+
+
+def chat(messages: list[dict], *, task: str = "chat", model: str | None = None, tools: list | None = None,
+         temperature: float = 0.2, max_tokens: int = 900, json_mode: bool = False, timeout: float = 60) -> dict:
+    """Ask the best model for `task`; if it is missing or failing, try the next one.
+    Returns the assistant message; message["_model"] names the model that answered."""
+    if not enabled():
+        raise AIError("AI is not configured. Set AI_API_KEY.")
+    tried, last = [], None
+    for m in candidates(task, model):
+        try:
+            msg = _call(m, messages, tools, temperature, max_tokens, json_mode, timeout)
+        except AIError as e:
+            tried.append(m)
+            last = e
+            if e.status in ACCOUNT_ERRORS:
+                break
+            log.info("AI model %s unavailable for %s (%s); trying the next one", m, task, e.status or "network")
+            continue
+        STATUS.update(checked=True, ok=True, error=None)
+        if tried:
+            log.info("AI %s answered by %s after %s failed", task, m, ", ".join(tried))
+        return msg
     STATUS.update(checked=True, ok=False, error=str(last))
     raise last
 
@@ -134,16 +209,68 @@ def ping() -> dict:
         STATUS.update(checked=True, ok=None, error=None)
         return status()
     try:
-        chat([{"role": "user", "content": "Reply with the word OK."}], max_tokens=20, timeout=60)
-        log.info("AI layer ready: %s via %s (%s)", model_name(), provider(), base_url())
+        m = chat([{"role": "user", "content": "Reply with the word OK."}], task="fast", max_tokens=20, timeout=60)
+        log.info("AI layer ready via %s (%s). Models: %s", provider(), base_url(),
+                 ", ".join(f"{t}={task_model(t)}" for t in TASKS) + f"; checked with {m['_model']}")
     except AIError as e:
         log.warning("AI layer not working: %s", e)
     return status()
 
 
 def status() -> dict:
-    return {"enabled": enabled(), "model": model_name() if enabled() else None,
-            "provider": provider() if enabled() else None, "ok": STATUS["ok"], "error": STATUS["error"]}
+    on = enabled()
+    return {"enabled": on, "model": model_name() if on else None, "provider": provider() if on else None,
+            "models": {t: task_model(t) for t in TASKS} if on else {}, "fallbacks": fallbacks() if on else [],
+            "ok": STATUS["ok"], "error": STATUS["error"]}
+
+
+# ---------------------------------------------------------------- live model catalog
+_CATALOG: dict = {"at": 0.0, "models": []}
+
+
+def list_models(refresh: bool = False) -> list[dict]:
+    """Models the provider offers, with what each can do (tool calling, reasoning, vision) when the provider says.
+    Cached for 6 hours. Falls back to the configured models if the catalog can't be read."""
+    if not enabled():
+        return []
+    if not refresh and _CATALOG["models"] and time.time() - _CATALOG["at"] < 6 * 3600:
+        return _CATALOG["models"]
+    headers = {"Authorization": f"Bearer {_key()}"}
+    models = []
+    try:
+        r = httpx.get(f"{base_url()}/models", headers=headers, timeout=20)
+        r.raise_for_status()
+        ids = sorted({m["id"] for m in r.json().get("data", []) if m.get("id")})
+    except (httpx.HTTPError, ValueError, KeyError) as e:
+        log.info("Couldn't read the model catalog (%s); using the configured models", e)
+        ids = []
+    if ids and _is_ollama():
+        root = base_url().rsplit("/v1", 1)[0]
+
+        def show(mid: str) -> dict:
+            try:
+                d = httpx.post(f"{root}/api/show", headers=headers, json={"model": mid}, timeout=15).json()
+                caps = d.get("capabilities") or []
+                return {"id": mid, "tools": "tools" in caps, "thinking": "thinking" in caps, "vision": "vision" in caps}
+            except (httpx.HTTPError, ValueError):
+                return {"id": mid, "tools": None, "thinking": None, "vision": None}
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(8) as ex:
+            models = list(ex.map(show, ids[:60]))
+    else:
+        models = [{"id": m, "tools": None, "thinking": None, "vision": None} for m in ids]
+    if not models:
+        models = [{"id": m, "tools": None, "thinking": None, "vision": None} for m in configured_models()]
+    _CATALOG.update(at=time.time(), models=models)
+    return models
+
+
+def allowed_model(name: str | None) -> str | None:
+    """A model the user picked in the app, if it is one we know about (configured or in the provider's catalog)."""
+    if not name:
+        return None
+    known = set(configured_models()) | {m["id"] for m in (_CATALOG["models"] or [])}
+    return name if name in known else None
 
 
 def parse_json(text: str) -> dict:
@@ -216,18 +343,19 @@ def _items(v, limit: int = 4) -> list[str]:
     return [str(x).strip() for x in v if str(x).strip()][:limit]
 
 
-def business_insight(question: str, res: dict) -> dict:
+def business_insight(question: str, res: dict, model: str | None = None) -> dict:
     """Executive summary plus recommended actions, risks and next questions, from the engine's computed facts."""
     facts = answer_facts(res)
     msg = chat([{"role": "system", "content": SUMMARY_SYSTEM},
                 {"role": "user", "content": f"Question: {question}\n\nFacts (JSON):\n{json.dumps(facts, default=str)[:9000]}"}],
-               temperature=0.3, max_tokens=700, json_mode=True)
+               task="insight", model=model, temperature=0.3, max_tokens=700, json_mode=True)
     text = (msg.get("content") or "").strip()
     data = parse_json(text)
     if not data.get("summary"):  # the model ignored JSON mode: keep its text as the summary
-        return {"summary": text, "recommendations": [], "risks": [], "next_questions": []}
+        return {"summary": text, "recommendations": [], "risks": [], "next_questions": [], "model": msg["_model"]}
     return {"summary": str(data["summary"]).strip(), "recommendations": _items(data.get("recommendations")),
-            "risks": _items(data.get("risks"), 3), "next_questions": _items(data.get("next_questions"), 3)}
+            "risks": _items(data.get("risks"), 3), "next_questions": _items(data.get("next_questions"), 3),
+            "model": msg["_model"]}
 
 
 def summarize(question: str, res: dict) -> str:
@@ -252,7 +380,7 @@ def route(question: str, catalog, history: list | None = None) -> dict:
             {"role": "user", "content": f"Tables:\n{ctx}\n\n"
                                         + (f"Previous question: {history[-1]}\n" if history else "")
                                         + f"Question: {question}"}]
-    out = parse_json(chat(msgs, temperature=0, max_tokens=150, json_mode=True).get("content"))
+    out = parse_json(chat(msgs, task="fast", temperature=0, max_tokens=150, json_mode=True).get("content"))
     if out.get("action") == "analysis" and str(out.get("question") or "").strip():
         return {"action": "analysis", "question": str(out["question"]).strip()[:300]}
     return {"action": "chat"}
@@ -272,6 +400,12 @@ CHAT_SYSTEM = (
     "- If the question is not about the data (e.g. how to use a feature, general advice), answer briefly and "
     "helpfully without calling the tool.\n\nAvailable data:\n{schema}")
 
+DEEP_EXTRA = (
+    "\n\nDEEP ANALYSIS MODE: the user wants a thorough answer. Look at the question from several angles with "
+    "run_analysis (for example the overall trend, the breakdown by the main categories, what drove the change, "
+    "anomalies, and a forecast when it helps; up to 6 calls). Then answer with: a direct answer, the key evidence as "
+    "bullets, 2-3 recommended actions, and risks to watch. Keep it under 400 words.")
+
 TOOLS = [{"type": "function", "function": {
     "name": "run_analysis",
     "description": "Run one analysis question on the user's data with Insight Engine and get exact results "
@@ -281,18 +415,26 @@ TOOLS = [{"type": "function", "function": {
         "required": ["question"]}}}]
 
 
-def ai_chat(question: str, catalog, run_tool, history: list | None = None, max_calls: int = 4) -> dict:
-    """Returns {"answer": markdown, "analyses": [(question, result_dict), ...]}."""
-    msgs = [{"role": "system", "content": CHAT_SYSTEM.replace("{schema}", schema_context(catalog))}]
+def ai_chat(question: str, catalog, run_tool, history: list | None = None, max_calls: int | None = None,
+            model: str | None = None, deep: bool = False) -> dict:
+    """Returns {"answer": markdown, "analyses": [(question, result_dict), ...], "model": name}."""
+    task = "deep" if deep else "chat"
+    max_calls = max_calls or (6 if deep else 4)
+    system = CHAT_SYSTEM.replace("{schema}", schema_context(catalog)) + (DEEP_EXTRA if deep else "")
+    msgs = [{"role": "system", "content": system}]
+    used = None
     for h in (history or [])[-4:]:
         msgs.append({"role": "user", "content": h})
     msgs.append({"role": "user", "content": question})
     analyses = []
     for _ in range(max_calls + 1):
-        m = chat(msgs, tools=TOOLS if len(analyses) < max_calls else None, temperature=0.2, max_tokens=900)
+        # stay on the model that started the conversation, so tool-call ids and reasoning stay consistent
+        m = chat(msgs, task=task, model=used or model, tools=TOOLS if len(analyses) < max_calls else None,
+                 temperature=0.2, max_tokens=1600 if deep else 900, timeout=120 if deep else 60)
+        used = m["_model"]
         calls = m.get("tool_calls") or []
         if not calls:
-            return {"answer": (m.get("content") or "").strip(), "analyses": analyses}
+            return {"answer": (m.get("content") or "").strip(), "analyses": analyses, "model": used}
         msgs.append({"role": "assistant", "content": m.get("content") or "", "tool_calls": calls})
         for tc in calls:
             try:
@@ -306,4 +448,5 @@ def ai_chat(question: str, catalog, run_tool, history: list | None = None, max_c
             else:
                 payload = {"error": "No question given or call limit reached."}
             msgs.append({"role": "tool", "tool_call_id": tc.get("id", ""), "content": json.dumps(payload, default=str)[:8000]})
-    return {"answer": "I couldn't finish the analysis in time. Try a more specific question.", "analyses": analyses}
+    return {"answer": "I couldn't finish the analysis in time. Try a more specific question.", "analyses": analyses,
+            "model": used}

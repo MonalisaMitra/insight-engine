@@ -77,7 +77,7 @@ function renderAnswerCard(res, question, opts = {}) {
   if (res.ai_answer) {
     const ai = document.createElement("div");
     ai.className = "ai-answer";
-    ai.innerHTML = aiBadge(res.ai?.model) + mdBlock(res.ai_answer) +
+    ai.innerHTML = aiBadge(res.ai?.model) + (res.ai?.mode === "deep" ? `<span class="ai-badge deep">🧠 Deep analysis</span>` : "") + mdBlock(res.ai_answer) +
       ((res.ai_analyses || []).length ? `<details class="ai-steps"><summary>How I worked this out (${res.ai_analyses.length} ${res.ai_analyses.length === 1 ? "analysis" : "analyses"})</summary><ul>${
         res.ai_analyses.map((a) => `<li><b>${esc(a.question)}</b> — ${md(a.headline)}</li>`).join("")}</ul></details>` : "");
     $(".headline", card).replaceWith(ai);

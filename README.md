@@ -70,6 +70,18 @@ Ollama Cloud setup: put `OLLAMA_API_KEY=<your key>` in `.env` (local) or in your
 
 ## Deploy
 
+### Several models, each for the job it does best
+
+| Job | Setting | Default on Ollama Cloud |
+|---|---|---|
+| Routing unclear questions, start-up check | `AI_MODEL_FAST` | `gpt-oss:20b` (small, quick) |
+| Business-insight panel | `AI_MODEL_INSIGHT` | same as `AI_MODEL` |
+| ✨ AI chat (tool calling) | `AI_MODEL` | `deepseek-v4.1-flash` |
+| 🧠 Deep analysis (up to 6 analyses, recommendations and risks) | `AI_MODEL_DEEP` | `kimi-k2.6` |
+| Backups, tried in order if a model is missing or down | `AI_MODEL_FALLBACKS` | `deepseek-v4-flash,gpt-oss:20b,glm-5` |
+
+The picker next to **✨ AI** offers *Auto* (the table above), *🧠 Deep analysis*, or any one model from the provider's live catalog (`GET /api/ai/models`, refreshed every 6 hours; models without tool calling are hidden). Each AI answer shows which model wrote it. Account problems (bad key, no credits, rate limit) stop at once instead of trying every model. Model names change: check yours with `curl -H "Authorization: Bearer $OLLAMA_API_KEY" https://ollama.com/api/tags`.
+
 **Render:** `render.yaml` is a ready blueprint. Set `OLLAMA_API_KEY` in the Render dashboard.
 
 **Docker (any host):**
@@ -94,6 +106,7 @@ The image contains no secrets. Pass keys at run time with `--env-file` or `-e OL
 | `OLLAMA_API_KEY` / `AI_API_KEY` | Turns on the optional AI layer (also read from `QWEN_API_KEY`, `DASHSCOPE_API_KEY`). |
 | `AI_BASE_URL` | OpenAI-compatible endpoint: `https://ollama.com/v1` (Ollama Cloud) or `https://dashscope-intl.aliyuncs.com/compatible-mode/v1` (Qwen). |
 | `AI_MODEL` | e.g. `deepseek-v4.1-flash` on Ollama Cloud, `qwen-plus` on Qwen. |
+| `AI_MODEL_FAST`, `AI_MODEL_INSIGHT`, `AI_MODEL_DEEP`, `AI_MODEL_FALLBACKS` | Optional model per job and backup list (see *Several models*). |
 | `AI_ENABLED` | `0` switches the AI layer off without removing the key. |
 
 ## Notes and limits

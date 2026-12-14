@@ -32,6 +32,11 @@ def fake_qwen(monkeypatch):
 
     def fake_chat(messages, **kw):
         calls.append({"messages": messages, **kw})
+        out = _fake_reply(messages, kw)
+        out["_model"] = kw.get("model") or f"model-for-{kw.get('task', 'chat')}"
+        return out
+
+    def _fake_reply(messages, kw):
         sysmsg = messages[0]["content"]
         if sysmsg.startswith("You route"):
             return {"content": json.dumps(script.get("route", {"action": "chat"}))}
@@ -134,3 +139,83 @@ def test_ollama_cloud_defaults_and_no_credit_message(monkeypatch):
     assert llm.enabled() and llm.base_url() == "https://ollama.com/v1" and llm.model_name() == "deepseek-v4.1-flash"
     msg = llm._explain(402, '{"error":{"message":"Add usage credits or subscribe"}}')
     assert "no usage credits" in msg and "ollama.com/plans" in msg
+
+
+# ---------------------------------------------------------------- several models
+AI_VARS = ("AI_API_KEY", "OLLAMA_API_KEY", "QWEN_API_KEY", "DASHSCOPE_API_KEY", "AI_BASE_URL", "QWEN_BASE_URL",
+           "AI_MODEL", "QWEN_MODEL", "AI_MODEL_FAST", "AI_MODEL_INSIGHT", "AI_MODEL_DEEP", "AI_MODEL_FALLBACKS")
+
+
+@pytest.fixture
+def ollama_env(monkeypatch):
+    for k in AI_VARS:
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("AI_API_KEY", "k")
+    monkeypatch.setenv("AI_BASE_URL", "https://ollama.com/v1")
+    monkeypatch.setenv("AI_MODEL", "chat-model")
+    return monkeypatch
+
+
+def test_each_task_has_its_own_model(ollama_env):
+    assert llm.task_model("chat") == "chat-model"
+    assert llm.task_model("insight") == "chat-model"
+    assert llm.task_model("fast") == "gpt-oss:20b" and llm.task_model("deep") == "kimi-k2.6"
+    ollama_env.setenv("AI_MODEL_FAST", "tiny")
+    ollama_env.setenv("AI_MODEL_DEEP", "big")
+    ollama_env.setenv("AI_MODEL_FALLBACKS", "spare1, spare2")
+    assert llm.candidates("fast") == ["tiny", "chat-model", "spare1", "spare2"]
+    assert llm.candidates("deep", model="picked") == ["picked", "big", "chat-model", "spare1", "spare2"]
+    assert llm.status()["models"] == {"fast": "tiny", "insight": "chat-model", "chat": "chat-model", "deep": "big"}
+
+
+def test_falls_back_to_next_model_when_one_is_missing(ollama_env):
+    ollama_env.setenv("AI_MODEL_FALLBACKS", "spare")
+    tried = []
+
+    def fake_call(model, *a):
+        tried.append(model)
+        if model != "spare":
+            raise llm.AIError("not found", 404, model)
+        return {"content": "hi", "_model": model}
+    ollama_env.setattr(llm, "_call", fake_call)
+    m = llm.chat([{"role": "user", "content": "x"}], task="fast")
+    assert m["_model"] == "spare" and tried == ["gpt-oss:20b", "chat-model", "spare"]
+
+
+def test_account_errors_stop_without_trying_other_models(ollama_env):
+    tried = []
+
+    def fake_call(model, *a):
+        tried.append(model)
+        raise llm.AIError("no credits", 402, model)
+    ollama_env.setattr(llm, "_call", fake_call)
+    with pytest.raises(llm.AIError):
+        llm.chat([{"role": "user", "content": "x"}])
+    assert tried == ["chat-model"]
+
+
+def test_deep_analysis_and_model_pick(client, fake_qwen, monkeypatch):
+    calls, _ = fake_qwen
+    monkeypatch.setenv("AI_MODEL", "chat-model")
+    r = client.post("/api/ask", json={"question": "how is the business doing?", "session_id": "deep", "mode": "deep"}).json()
+    assert r["ai"]["mode"] == "deep" and r["ai_answer"]
+    first = next(c for c in calls if "AI analyst" in c["messages"][0]["content"])
+    assert first["task"] == "deep" and "DEEP ANALYSIS MODE" in first["messages"][0]["content"]
+    calls.clear()
+    client.post("/api/ask", json={"question": "what should I focus on?", "session_id": "pick", "mode": "ai",
+                                  "ai_model": "chat-model"})
+    assert calls[0]["model"] == "chat-model"
+    calls.clear()
+    client.post("/api/ask", json={"question": "what should I focus on?", "session_id": "pick2", "mode": "ai",
+                                  "ai_model": "not-a-known-model"})
+    assert calls[0]["model"] is None          # unknown names are ignored: Auto is used
+
+
+def test_models_endpoint_falls_back_to_configured(client, ollama_env):
+    def offline(*a, **k):
+        raise llm.httpx.ConnectError("offline")
+    ollama_env.setattr(llm.httpx, "get", offline)
+    llm._CATALOG.update(at=0, models=[])
+    r = client.get("/api/ai/models?refresh=true").json()
+    ids = [m["id"] for m in r["models"]]
+    assert r["enabled"] and "chat-model" in ids and "kimi-k2.6" in ids and r["tasks"]["deep"] == "kimi-k2.6"

@@ -382,3 +382,8 @@ td.num, th.num { text-align: right; }
 .ai-block ul { margin: 2px 0 4px; font-size: 14px; }
 .ai-summary.ai-error { background: var(--surface-2); border-color: var(--border); font-size: 13px; }
 @media (max-width: 720px) { .ai-grid { grid-template-columns: 1fr; } }
+
+.ai-model { border: 1px solid var(--border); background: var(--surface); color: var(--text-2); border-radius: 12px; padding: 0 10px; max-width: 220px; font-size: 13px; cursor: pointer; }
+.ai-model:hover, .ai-model:focus { border-color: var(--accent); color: var(--text); }
+.ai-badge.deep { margin-left: 6px; }
+@media (max-width: 760px) { .ai-model { max-width: 120px; } }
