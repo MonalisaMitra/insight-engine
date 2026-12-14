@@ -15,7 +15,7 @@ async function api(path, opts = {}) {
   const res = await fetch(path, opts);
   if ((res.headers.get("content-type") || "").includes("spreadsheet")) return res;
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.detail || res.statusText);
+  if (!res.ok) { const err = new Error(data.detail || res.statusText); err.status = res.status; throw err; }
   return data;
 }
 const post = (path, body, method = "POST") => api(path, { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
@@ -322,8 +322,30 @@ let aiPick = "";   // "" = best model for each task · DEEP = deep analysis · o
 try { aiMode = localStorage.getItem("ie_ai_mode") === "1"; aiPick = localStorage.getItem("ie_ai_model") || ""; } catch {}
 const pickedModel = () => (aiPick && aiPick !== DEEP ? aiPick : null);
 const SKIP_SUMMARY = ["help", "list_tables", "describe", "show_rows"];
+/* one notice when the AI account can't be used (no credits / bad key), instead of an error on every answer */
+function showAiNotice(message) {
+  aiInfo.blocked = true;
+  let n = $("#aiNotice");
+  if (!n) {
+    n = document.createElement("div");
+    n.id = "aiNotice";
+    n.className = "ai-notice";
+    $("#composer").before(n);
+  }
+  const link = /ollama\.com\/plans/.test(message) ? ` <a href="https://ollama.com/plans" target="_blank" rel="noopener">Add credits</a> ·` : "";
+  n.innerHTML = `<span><b>AI is paused.</b> ${esc(message.replace(/\s*Add credits or a plan at https:\/\/ollama\.com\/plans, then try again\.?/, ""))} Answers still work without it.</span>
+    <span class="ai-notice-actions">${link} <button type="button" class="linklike" data-retry>Retry</button> <button type="button" class="linklike" data-hide aria-label="Dismiss">✕</button></span>`;
+  $("[data-hide]", n).onclick = () => n.remove();
+  $("[data-retry]", n).onclick = async () => {
+    n.querySelector("span").innerHTML = "<b>Checking the AI account…</b>";
+    try { aiInfo = { ...aiInfo, ...(await api("/api/ai/status?check=true")) }; } catch {}
+    if (aiInfo.ok) { aiInfo.blocked = false; n.remove(); toast("AI is working again ✨"); }
+    else showAiNotice(aiInfo.error || "The AI account is still unavailable.");
+  };
+}
+
 async function addAiSummary(res, question, card, chat, idx) {
-  if (!aiInfo.enabled || res.ai_answer || res.ai_summary || !res.headline || !res.interpretation) return;
+  if (!aiInfo.enabled || aiInfo.blocked || res.ai_answer || res.ai_summary || !res.headline || !res.interpretation) return;
   if (SKIP_SUMMARY.includes(res.interpretation.intent)) return;
   setAiSummary(card, null, aiInfo.model);
   try {
@@ -335,7 +357,11 @@ async function addAiSummary(res, question, card, chat, idx) {
       Object.assign(chat.messages[idx].res, { ai_summary: r.summary, ai_summary_model: r.model, ai_insight: extra });
       saveChats();
     }
-  } catch (e) { setAiError(card, e.message); console.warn("AI summary:", e.message); }
+  } catch (e) {
+    if (e.status === 503) { $(".ai-summary", card)?.remove(); showAiNotice(e.message); }   // account problem: one notice
+    else setAiError(card, e.message);
+    console.warn("AI summary:", e.message);
+  }
 }
 async function initAi() {
   try { aiInfo = await api("/api/ai/status"); } catch { aiInfo = { enabled: false }; }
@@ -343,6 +369,7 @@ async function initAi() {
   if (!btn) return;
   if (!aiInfo.enabled) { btn.classList.add("hidden"); aiMode = false; return; }
   btn.classList.remove("hidden");
+  if (aiInfo.blocked && aiInfo.error) showAiNotice(aiInfo.error);
   const paint = () => {
     btn.classList.toggle("on", aiMode);
     btn.title = aiMode ? `AI chat is on (${aiInfo.model}): open-ended answers, numbers still come from your data. Click to switch off.`

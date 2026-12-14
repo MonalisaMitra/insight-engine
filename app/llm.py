@@ -38,6 +38,8 @@ log = logging.getLogger("insight-engine.ai")
 
 QWEN_BASE = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
 OLLAMA_BASE = "https://ollama.com/v1"
+GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta/openai"
+GEMINI_MODEL = "gemini-3.8-flash"
 
 
 def _env(*names: str) -> str:
@@ -45,22 +47,41 @@ def _env(*names: str) -> str:
 
 
 def _key() -> str:
-    return _env("AI_API_KEY", "OLLAMA_API_KEY", "QWEN_API_KEY", "DASHSCOPE_API_KEY")
+    return _env("AI_API_KEY", "OLLAMA_API_KEY", "GEMINI_API_KEY", "QWEN_API_KEY", "DASHSCOPE_API_KEY")
+
+
+def is_local() -> bool:
+    """A model server on this machine or your network (e.g. free local Ollama at http://localhost:11434/v1)."""
+    u = _env("AI_BASE_URL", "QWEN_BASE_URL").lower()
+    return any(h in u for h in ("localhost", "127.0.0.1", "0.0.0.0", ":11434", "host.docker.internal"))
 
 
 def enabled() -> bool:
-    return bool(_key()) and os.environ.get("AI_ENABLED", "1").strip().lower() not in ("0", "false", "no", "off")
+    return (bool(_key()) or is_local()) and os.environ.get("AI_ENABLED", "1").strip().lower() not in ("0", "false", "no", "off")
 
 
 def base_url() -> str:
     url = _env("AI_BASE_URL", "QWEN_BASE_URL")
     if not url:
-        url = OLLAMA_BASE if _env("OLLAMA_API_KEY") and not _env("AI_API_KEY") else QWEN_BASE
+        if _env("AI_API_KEY"):
+            url = QWEN_BASE
+        elif _env("OLLAMA_API_KEY"):
+            url = OLLAMA_BASE
+        elif _env("GEMINI_API_KEY"):
+            url = GEMINI_BASE
+        else:
+            url = QWEN_BASE
     return url.rstrip("/")
 
 
 def model_name() -> str:
-    return _env("AI_MODEL", "QWEN_MODEL") or ("deepseek-v4.1-flash" if "ollama.com" in base_url() else "qwen-plus")
+    chosen = _env("AI_MODEL", "QWEN_MODEL")
+    if chosen:
+        return chosen
+    u = base_url()
+    if ":11434" in u:
+        return "qwen3:4b"
+    return "deepseek-v4.1-flash" if "ollama.com" in u else GEMINI_MODEL if "generativelanguage" in u else "qwen-plus"
 
 
 # ---------------------------------------------------------------- models per task
@@ -74,7 +95,8 @@ TASKS = ("fast", "insight", "chat", "deep")
 
 
 def _is_ollama() -> bool:
-    return "ollama" in base_url()
+    """Ollama Cloud (paid). A local Ollama uses AI_MODEL for every job unless you set the per-job models."""
+    return "ollama.com" in base_url()
 
 
 def _split(v: str) -> list[str]:
@@ -112,10 +134,17 @@ def configured_models() -> list[str]:
 
 def provider() -> str:
     u = base_url()
-    return "Ollama Cloud" if "ollama" in u else "Qwen" if "dashscope" in u else "the AI provider"
+    return ("Ollama (local, free)" if ":11434" in u else "Ollama Cloud" if "ollama" in u else "Google Gemini" if "generativelanguage" in u
+            else "Qwen" if "dashscope" in u else "the AI provider")
 
 
-STATUS: dict = {"checked": False, "ok": None, "error": None}
+STATUS: dict = {"checked": False, "ok": None, "error": None, "blocked_until": 0.0, "blocked_status": None}
+BLOCK_SECONDS = {401: 600, 402: 600, 403: 600, 429: 60}   # bad key / no credits: re-check every 10 minutes
+
+
+def blocked() -> bool:
+    """True while the account is known to be unusable (bad key, no credits, rate limit), so we don't call it again."""
+    return time.time() < STATUS["blocked_until"]
 
 
 class AIError(RuntimeError):
@@ -154,7 +183,7 @@ def _call(model: str, messages: list[dict], tools, temperature, max_tokens, json
         body["tools"] = tools
     if json_mode:
         body["response_format"] = {"type": "json_object"}
-    headers = {"Authorization": f"Bearer {_key()}", "Content-Type": "application/json"}
+    headers = {"Authorization": f"Bearer {_key() or 'ollama'}", "Content-Type": "application/json"}
     last = None
     for attempt in range(3):
         try:
@@ -180,10 +209,14 @@ def _call(model: str, messages: list[dict], tools, temperature, max_tokens, json
 
 def chat(messages: list[dict], *, task: str = "chat", model: str | None = None, tools: list | None = None,
          temperature: float = 0.2, max_tokens: int = 900, json_mode: bool = False, timeout: float = 60) -> dict:
+    if is_local():
+        timeout = max(timeout, 300)   # a laptop model can take a while, especially on the first (loading) call
     """Ask the best model for `task`; if it is missing or failing, try the next one.
     Returns the assistant message; message["_model"] names the model that answered."""
     if not enabled():
         raise AIError("AI is not configured. Set AI_API_KEY.")
+    if blocked():
+        raise AIError(STATUS["error"] or "The AI account is unavailable.", STATUS["blocked_status"])
     tried, last = [], None
     for m in candidates(task, model):
         try:
@@ -192,10 +225,11 @@ def chat(messages: list[dict], *, task: str = "chat", model: str | None = None, 
             tried.append(m)
             last = e
             if e.status in ACCOUNT_ERRORS:
+                STATUS.update(blocked_until=time.time() + BLOCK_SECONDS[e.status], blocked_status=e.status)
                 break
             log.info("AI model %s unavailable for %s (%s); trying the next one", m, task, e.status or "network")
             continue
-        STATUS.update(checked=True, ok=True, error=None)
+        STATUS.update(checked=True, ok=True, error=None, blocked_until=0.0, blocked_status=None)
         if tried:
             log.info("AI %s answered by %s after %s failed", task, m, ", ".join(tried))
         return msg
@@ -204,7 +238,8 @@ def chat(messages: list[dict], *, task: str = "chat", model: str | None = None, 
 
 
 def ping() -> dict:
-    """Checks the key/model with a tiny request. Used at start-up and by /api/ai/status."""
+    """Checks the key/model with a tiny request. Used at start-up and by /api/ai/status?check=true."""
+    STATUS.update(blocked_until=0.0)   # an explicit check always tries again
     if not enabled():
         STATUS.update(checked=True, ok=None, error=None)
         return status()
@@ -221,7 +256,7 @@ def status() -> dict:
     on = enabled()
     return {"enabled": on, "model": model_name() if on else None, "provider": provider() if on else None,
             "models": {t: task_model(t) for t in TASKS} if on else {}, "fallbacks": fallbacks() if on else [],
-            "ok": STATUS["ok"], "error": STATUS["error"]}
+            "ok": STATUS["ok"], "error": STATUS["error"], "blocked": blocked(), "blocked_status": STATUS["blocked_status"]}
 
 
 # ---------------------------------------------------------------- live model catalog
@@ -235,16 +270,16 @@ def list_models(refresh: bool = False) -> list[dict]:
         return []
     if not refresh and _CATALOG["models"] and time.time() - _CATALOG["at"] < 6 * 3600:
         return _CATALOG["models"]
-    headers = {"Authorization": f"Bearer {_key()}"}
+    headers = {"Authorization": f"Bearer {_key() or 'ollama'}"}
     models = []
     try:
         r = httpx.get(f"{base_url()}/models", headers=headers, timeout=20)
         r.raise_for_status()
-        ids = sorted({m["id"] for m in r.json().get("data", []) if m.get("id")})
+        ids = sorted({m["id"].removeprefix("models/") for m in r.json().get("data", []) if m.get("id")})
     except (httpx.HTTPError, ValueError, KeyError) as e:
         log.info("Couldn't read the model catalog (%s); using the configured models", e)
         ids = []
-    if ids and _is_ollama():
+    if ids and (_is_ollama() or ":11434" in base_url()):
         root = base_url().rsplit("/v1", 1)[0]
 
         def show(mid: str) -> dict:

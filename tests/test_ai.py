@@ -24,6 +24,13 @@ def client():
         yield c
 
 
+@pytest.fixture(autouse=True)
+def _fresh_ai_status():
+    llm.STATUS.update(blocked_until=0.0, blocked_status=None, ok=None, error=None)
+    yield
+    llm.STATUS.update(blocked_until=0.0, blocked_status=None)
+
+
 @pytest.fixture
 def fake_qwen(monkeypatch):
     """Replaces the HTTP call with a scripted model and records what it was sent."""
@@ -142,7 +149,7 @@ def test_ollama_cloud_defaults_and_no_credit_message(monkeypatch):
 
 
 # ---------------------------------------------------------------- several models
-AI_VARS = ("AI_API_KEY", "OLLAMA_API_KEY", "QWEN_API_KEY", "DASHSCOPE_API_KEY", "AI_BASE_URL", "QWEN_BASE_URL",
+AI_VARS = ("AI_API_KEY", "OLLAMA_API_KEY", "GEMINI_API_KEY", "QWEN_API_KEY", "DASHSCOPE_API_KEY", "AI_BASE_URL", "QWEN_BASE_URL",
            "AI_MODEL", "QWEN_MODEL", "AI_MODEL_FAST", "AI_MODEL_INSIGHT", "AI_MODEL_DEEP", "AI_MODEL_FALLBACKS")
 
 
@@ -219,3 +226,43 @@ def test_models_endpoint_falls_back_to_configured(client, ollama_env):
     r = client.get("/api/ai/models?refresh=true").json()
     ids = [m["id"] for m in r["models"]]
     assert r["enabled"] and "chat-model" in ids and "kimi-k2.6" in ids and r["tasks"]["deep"] == "kimi-k2.6"
+
+
+def test_no_credits_pauses_ai_instead_of_retrying_every_answer(client, ollama_env):
+    calls = []
+
+    def no_credits(model, *a):
+        calls.append(model)
+        raise llm.AIError("no usage credits (402)", 402, model)
+    ollama_env.setattr(llm, "_call", no_credits)
+    res = client.post("/api/ask", json={"question": "revenue by region", "session_id": "nc", "mode": "engine"}).json()
+    r1 = client.post("/api/ai/summary", json={"question": "q", "result": res})
+    r2 = client.post("/api/ai/summary", json={"question": "q", "result": res})
+    assert r1.status_code == 503 and r2.status_code == 503 and "402" in r2.json()["detail"]
+    assert len(calls) == 1                                 # the second answer didn't call the provider again
+    assert client.get("/api/ai/status").json()["blocked"] is True
+    r = client.post("/api/ask", json={"question": "what should I focus on?", "session_id": "nc2", "mode": "ai"}).json()
+    assert r["headline"] and "ai_answer" not in r          # chat still answers, from the engine
+    ollama_env.setattr(llm, "_call", lambda model, *a: {"content": "OK", "_model": model})
+    assert client.get("/api/ai/status?check=true").json()["ok"] is True   # Retry clears the pause
+    assert client.get("/api/ai/status").json()["blocked"] is False
+
+
+def test_gemini_free_tier_setup(monkeypatch):
+    for k in AI_VARS:
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("GEMINI_API_KEY", "g")
+    assert llm.enabled() and llm.provider() == "Google Gemini"
+    assert llm.base_url() == "https://generativelanguage.googleapis.com/v1beta/openai"
+    assert llm.model_name() == "gemini-3.8-flash" and llm.task_model("deep") == "gemini-3.8-flash"
+    assert llm.fallbacks() == []
+
+
+def test_free_local_ollama_needs_no_key(monkeypatch):
+    for k in AI_VARS:
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("AI_BASE_URL", "http://localhost:11434/v1")
+    assert llm.enabled() and llm.is_local() and llm.provider() == "Ollama (local, free)"
+    assert llm.model_name() == "qwen3:4b" and llm.task_model("deep") == "qwen3:4b" and llm.fallbacks() == []
+    monkeypatch.setenv("AI_MODEL", "llama3.2:3b")
+    assert all(llm.task_model(t) == "llama3.2:3b" for t in llm.TASKS)

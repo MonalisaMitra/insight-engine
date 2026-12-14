@@ -527,7 +527,8 @@ def ai_summary(r: SummaryReq):
     try:
         return llm.business_insight(r.question, r.result, model=llm.allowed_model(r.ai_model))
     except llm.AIError as e:
-        raise HTTPException(502, str(e)) from e
+        # 503 = the AI account is unusable right now (bad key / no credits): the app stops asking until it's fixed
+        raise HTTPException(503 if e.status in llm.ACCOUNT_ERRORS else 502, str(e)) from e
 
 
 # ================================================================== pulse-style metrics
