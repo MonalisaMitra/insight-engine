@@ -149,7 +149,7 @@ def test_ollama_cloud_defaults_and_no_credit_message(monkeypatch):
 
 
 # ---------------------------------------------------------------- several models
-AI_VARS = ("AI_API_KEY", "OLLAMA_API_KEY", "GEMINI_API_KEY", "QWEN_API_KEY", "DASHSCOPE_API_KEY", "AI_BASE_URL", "QWEN_BASE_URL",
+AI_VARS = ("AI_LOCAL", "AI_API_KEY", "OLLAMA_API_KEY", "GEMINI_API_KEY", "QWEN_API_KEY", "DASHSCOPE_API_KEY", "AI_BASE_URL", "QWEN_BASE_URL",
            "AI_MODEL", "QWEN_MODEL", "AI_MODEL_FAST", "AI_MODEL_INSIGHT", "AI_MODEL_DEEP", "AI_MODEL_FALLBACKS")
 
 
@@ -284,3 +284,14 @@ def test_local_ollama_never_uses_cloud_models(client, monkeypatch):
     llm._CATALOG.update(at=0, models=[])
     ids = [m["id"] for m in client.get("/api/ai/models?refresh=true").json()["models"]]
     assert ids == ["llama3.2:3b", "qwen3:4b"]
+
+
+def test_ollama_on_your_mac_through_a_tunnel(monkeypatch):
+    for k in AI_VARS:
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("AI_BASE_URL", "https://monalisa-ai.ngrok-free.app/v1")
+    assert llm.enabled() and llm.is_local() and llm.model_name() == "qwen3:4b"
+    assert llm.provider() == "Ollama (local, free)" and llm.candidates("chat", "kimi-k2.6:cloud") == ["qwen3:4b"]
+    monkeypatch.setenv("AI_BASE_URL", "https://ai.example.com/v1")
+    monkeypatch.setenv("AI_LOCAL", "1")
+    assert llm.enabled() and llm.is_local()

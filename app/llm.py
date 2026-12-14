@@ -52,8 +52,11 @@ def _key() -> str:
 
 def is_local() -> bool:
     """A model server on this machine or your network (e.g. free local Ollama at http://localhost:11434/v1)."""
+    if _env("AI_LOCAL").lower() in ("1", "true", "yes"):   # your own Ollama behind a tunnel or another address
+        return True
     u = _env("AI_BASE_URL", "QWEN_BASE_URL").lower()
-    return any(h in u for h in ("localhost", "127.0.0.1", "0.0.0.0", ":11434", "host.docker.internal"))
+    return any(h in u for h in ("localhost", "127.0.0.1", "0.0.0.0", ":11434", "host.docker.internal",
+                                "ngrok", "trycloudflare.com"))
 
 
 def enabled() -> bool:
@@ -79,7 +82,7 @@ def model_name() -> str:
     if chosen:
         return chosen
     u = base_url()
-    if ":11434" in u:
+    if is_local():
         return "qwen3:4b"
     return "deepseek-v4.1-flash" if "ollama.com" in u else GEMINI_MODEL if "generativelanguage" in u else "qwen-plus"
 
@@ -141,7 +144,7 @@ def configured_models() -> list[str]:
 
 def provider() -> str:
     u = base_url()
-    return ("Ollama (local, free)" if ":11434" in u else "Ollama Cloud" if "ollama" in u else "Google Gemini" if "generativelanguage" in u
+    return ("Ollama (local, free)" if is_local() and "ollama.com" not in u else "Ollama Cloud" if "ollama" in u else "Google Gemini" if "generativelanguage" in u
             else "Qwen" if "dashscope" in u else "the AI provider")
 
 
@@ -288,7 +291,7 @@ def list_models(refresh: bool = False) -> list[dict]:
     except (httpx.HTTPError, ValueError, KeyError) as e:
         log.info("Couldn't read the model catalog (%s); using the configured models", e)
         ids = []
-    if ids and (_is_ollama() or ":11434" in base_url()):
+    if ids and (_is_ollama() or is_local()):
         root = base_url().rsplit("/v1", 1)[0]
 
         def show(mid: str) -> dict:
