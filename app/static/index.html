@@ -109,6 +109,11 @@ function drawChart(canvas, spec) {
   const type = spec.type === "hbar" || spec.type === "groupbar" ? "bar" : spec.type;
   const datasets = spec.series.map((s, si) => {
     const base = { label: s.name, data: s.values, borderWidth: 2, spanGaps: false };
+    if (spec.type === "line" && s.band) {
+      // forecast range: invisible edges, shaded area between low and high
+      return { ...base, borderWidth: 0, pointRadius: 0, tension: 0.25, borderColor: "transparent",
+        backgroundColor: "rgba(120,120,110,0.15)", fill: s.fill || false };
+    }
     if (spec.type === "line") {
       return { ...base, borderColor: si === 0 ? COLORS.main : (s.dashed ? COLORS.grey : COLORS.up),
         borderDash: s.dashed ? [6, 5] : [], tension: 0.25, fill: false,
@@ -127,7 +132,7 @@ function drawChart(canvas, spec) {
     options: {
       responsive: true, maintainAspectRatio: false, indexAxis: spec.type === "hbar" ? "y" : "x",
       plugins: {
-        legend: { display: spec.series.length > 1, position: "bottom", labels: { boxWidth: 10, font: { size: 11 } } },
+        legend: { display: spec.series.length > 1, position: "bottom", labels: { boxWidth: 10, font: { size: 11 }, filter: (it, d) => !d.datasets[it.datasetIndex].fill && d.datasets[it.datasetIndex].borderColor !== "transparent" } },
         title: { display: !!spec.title, text: spec.title, align: "start", font: { size: 12, weight: "500" }, color: "#6b6a64" },
         tooltip: { callbacks: { label: (c) => `${c.dataset.label}: ${fmt(c.raw)}` } },
       },

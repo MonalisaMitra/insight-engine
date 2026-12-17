@@ -22,6 +22,7 @@ import numpy as np
 import pandas as pd
 from scipy import stats
 
+from . import forecasting as F
 from .formatting import fmt, fmt_delta, label, pct, pick
 from .question_engine import Plan
 from .semantic import Dataset, Metric
@@ -50,6 +51,7 @@ class Context:
     cur: pd.DataFrame
     prev: pd.DataFrame
     full: pd.DataFrame             # all rows, all dates (with filters)
+    _cache: dict = field(default_factory=dict, repr=False)
 
     @property
     def recent(self) -> pd.DataFrame:
@@ -65,6 +67,46 @@ class Context:
 
 
 # ---------------------------------------------------------------- helpers
+@dataclass
+class Cleaned:
+    raw_daily: pd.Series
+    daily: pd.Series               # one-off days replaced by a typical day
+    outliers: list                 # list[F.Outlier]
+    monthly: pd.Series             # monthly totals built from the cleaned days
+    monthly_raw: pd.Series
+    adjusted_months: list[str]
+
+
+def _cleaned(c: Context) -> Cleaned:
+    """Cleaned version of the full history (computed once per question)."""
+    if "clean" in c._cache:
+        return c._cache["clean"]
+    m, data = c.metric, c.full
+    raw = F.daily_series(data, m)
+    if m.additive:
+        daily, outs = F.clean_daily(raw)
+        monthly = F.monthly_from_daily(daily, m)
+        adj = []
+    else:
+        daily, outs = raw, []
+        monthly, adj = F.hampel_monthly(_monthly(data, m).dropna())
+    res = Cleaned(raw, daily, outs, monthly, _monthly(data, m), adj)
+    c._cache["clean"] = res
+    return res
+
+
+def _outliers_in(cl: Cleaned, start, end) -> list:
+    s, e = pd.Timestamp(start), pd.Timestamp(end)
+    return [o for o in cl.outliers if s <= o.date <= e]
+
+
+def _spike_note(outs: list, m: Metric, ds: Dataset) -> str:
+    if not outs:
+        return ""
+    o = outs[0]
+    more = f" and {len(outs) - 1} other one-off day{'s' if len(outs) > 2 else ''}" if len(outs) > 1 else ""
+    return f"one-off day on {o.date.strftime('%d %b %Y')} ({fmt_delta(o.excess, m, ds)} above a normal day){more}"
+
 def _value(df: pd.DataFrame, m: Metric) -> float:
     return m.aggregate(df[m.column]) if len(df) else 0.0
 
@@ -122,14 +164,64 @@ def detect_change(c: Context) -> list[Insight]:
                 ly_change = (ly - lyp) / lyp * 100
                 if abs(change) >= 5 and np.sign(ly_change) == np.sign(change) and abs(ly_change) >= 0.5 * abs(change):
                     head += f" The same thing happened a year ago ({'+' if ly_change >= 0 else '−'}{pct(ly_change)}), so this looks seasonal."
-    impact = _clip(abs(change) / 20)
+    extra: dict = {}
+    score_change = change
+    if ds.date_column and len(c.full):
+        cl = _cleaned(c)
+        # 1) a one-off day in either period can create (or hide) the whole change
+        if m.additive:
+            oc, op = _outliers_in(cl, p.start, p.end), _outliers_in(cl, p.prev_start, p.prev_end)
+            if oc or op:
+                adj_cur = cur - sum(o.excess for o in oc)
+                adj_prev = prev - sum(o.excess for o in op)
+                if adj_prev:
+                    adj = (adj_cur - adj_prev) / adj_prev * 100
+                    if abs(adj - change) >= 3:
+                        where = "this period" if oc else "the comparison period"
+                        head += (f" Excluding a {_spike_note(oc or op, m, ds)} in {where}, the underlying change is "
+                                 f"{'+' if adj >= 0 else '−'}{pct(adj)}.")
+                        extra["underlying_pct_change"] = adj
+                        extra["excluded_days"] = [{"date": o.date.strftime("%d %b %Y"), "excess": o.excess}
+                                                  for o in (oc + op)]
+                        score_change = adj
+        # 2) is the move bigger than the usual period-to-period swing?
+        swing = _typical_swing(cl, p, m)
+        if swing and "same period last year" not in p.prev_label:
+            med, sd = swing
+            extra["typical_swing_pct"] = {"median": med, "spread": sd}
+            if abs(score_change - med) <= 1.5 * sd:
+                head += (f" That is within the normal {p.grain}-to-{p.grain} range "
+                         f"(typically {med:+.0f}% ± {sd:.0f}%).")
+                score_change = score_change * 0.5
+            elif abs(score_change - med) > 2.5 * sd:
+                head += f" That is well outside the normal {p.grain}-to-{p.grain} range ({med:+.0f}% ± {sd:.0f}%)."
+    impact = _clip(abs(score_change) / 20)
     conf = 0.9 if len(c.prev) > 30 else 0.6
     chart = {"type": "bar", "labels": [p.prev_label, p.label],
              "series": [{"name": name, "values": [round(prev, 2), round(cur, 2)]}],
              "highlight": [1], "format": m.format}
     return [Insight("change", max(0.25, impact * conf), head,
                     {"current": cur, "previous": prev, "delta": delta, "pct_change": change,
-                     "period": p.label, "compare_to": p.prev_label}, chart)]
+                     "period": p.label, "compare_to": p.prev_label, **extra}, chart)]
+
+
+def _typical_swing(cl: Cleaned, p, m: Metric) -> tuple[float, float] | None:
+    """Median and robust spread of past period-over-period % changes (spikes removed)."""
+    if p.grain not in ("month", "quarter"):
+        return None
+    s = cl.monthly.dropna()
+    s = s[s.index.end_time < pd.Timestamp(p.start)]       # only full periods before the one asked about
+    if p.grain == "quarter":
+        q = s.index.asfreq("Q")
+        cnt = s.groupby(q).size()
+        agg = s.groupby(q).agg("sum" if m.additive else "mean")
+        s = agg[cnt == 3]
+    ch = s.pct_change().replace([np.inf, -np.inf], np.nan).dropna() * 100
+    if len(ch) < (5 if p.grain == "month" else 3):
+        return None
+    med = float(ch.median())
+    sd = float(1.4826 * (ch - med).abs().median()) or float(ch.std())
+    return (med, max(sd, 1.0)) if sd else None
 
 
 def detect_drivers(c: Context) -> list[Insight]:
@@ -275,41 +367,82 @@ def detect_anomalies(c: Context, z_cut: float = 3.5) -> list[Insight]:
 
 
 def detect_trend(c: Context) -> list[Insight]:
+    """Robust trend: spikes removed, Theil-Sen slope, Mann-Kendall test, seasonality-aware, YoY."""
     m, ds, p = c.metric, c.ds, c.plan.period
     data = c.recent
-    s = _complete_months(_monthly(data, m), data["_date"].max().date() if len(data) else p.end).dropna()
-    months = 12
+    if not len(data):
+        return []
+    cl = _cleaned(c)
+    last_day = data["_date"].max().date()
+    full_s = _complete_months(cl.monthly, last_day).dropna()
+    full_s = full_s[full_s.index <= pd.Period(last_day, "M")]
     if c.plan.intent == "trend" and p.explicit and p.grain in ("year", "month") and (p.end - p.start).days > 90:
-        s = s[s.index >= pd.Period(p.start, "M")]
+        s = full_s[full_s.index >= pd.Period(p.start, "M")]
     else:
-        s = s.tail(months)
+        s = full_s.tail(12)
     if len(s) < 4:
         return []
-    x = np.arange(len(s))
-    res = stats.linregress(x, s.values)
-    mean = float(np.mean(s.values)) or 1
-    rate = res.slope / mean * 100
-    significant = res.pvalue < 0.05
-    if not significant or abs(rate) < 0.3:
-        head = f"No clear trend in {label(m).lower()}{c.scope} over the last {len(s)} months — it moves up and down without a steady direction."
-        score = 0.25
-    else:
+    seas = F.seasonal_strength(full_s.values)
+    # call it 'seasonal' only if the pattern repeats AND the yearly swing is big enough to matter
+    strong_season = seas > 0.5 and F.seasonal_amplitude(full_s.values) > 0.1
+    tr = F.robust_trend(s.values, seasonal_hint=seas if (strong_season and len(s) >= F.SEASON + 4) else 0.0)
+    yoy = F.robust_trend(full_s.values, seasonal_hint=seas).yoy_pct if len(full_s) >= F.SEASON + 3 else None
+    rate, n = tr.pct_per_month, len(s)
+    name = label(m)
+    steady = tr.p_value < 0.05 and abs(rate) >= 0.3
+    leaning = not steady and tr.p_value < 0.2 and abs(rate) >= 0.5
+    if strong_season and n >= 12 and not tr.deseasonalised and not steady:
+        head = (f"{name}{c.scope} follows a strong yearly pattern rather than a straight-line trend "
+                f"over the last {n} months.")
+        score = 0.45
+    elif steady:
         word = "upward" if rate > 0 else "downward"
         head = pick([
-            f"{label(m)}{c.scope} is on a steady {word} trend: about {fmt_delta(rate / 100 * mean, m, ds)} ({rate:+.1f}%) per month over the last {len(s)} months.",
-            f"Over the last {len(s)} months, {label(m).lower()}{c.scope} has been trending {'up' if rate > 0 else 'down'} by roughly {abs(rate):.1f}% a month.",
+            f"{name}{c.scope} is on a steady {word} trend: about {fmt_delta(tr.slope, m, ds)} ({rate:+.1f}%) per month over the last {n} months.",
+            f"Over the last {n} months, {name.lower()}{c.scope} has been trending {'up' if rate > 0 else 'down'} by roughly {abs(rate):.1f}% a month.",
         ], c.plan.question)
-        score = _clip(0.3 + abs(rate) / 6) * (0.95 if res.rvalue ** 2 > 0.5 else 0.7)
-    best, worst = s.idxmax(), s.idxmin()
-    head += f" Best month: {best.strftime('%b %Y')} ({fmt(s.max(), m, ds)})."
-    fit = res.intercept + res.slope * x
+        if tr.deseasonalised:
+            head += " (seasonal ups and downs removed)."
+        score = _clip(0.3 + abs(rate) / 6) * (0.95 if tr.r_squared > 0.5 else 0.75)
+    elif leaning:
+        head = (f"{name}{c.scope} leans {'up' if rate > 0 else 'down'} ({rate:+.1f}% a month over the last {n} months), "
+                f"but not steadily enough to call it a clear trend.")
+        score = 0.35
+    else:
+        head = f"No clear trend in {name.lower()}{c.scope} over the last {n} months — it moves up and down without a steady direction."
+        score = 0.25
+    # momentum: are the latest months breaking away from the trend line?
+    momentum = None
+    if n >= 6 and (steady or leaning):
+        recent_gap = float(s.values[-3:].sum() / tr.fitted[-3:].sum() - 1) * 100 if tr.fitted[-3:].sum() else 0.0
+        resid = (s.values - tr.fitted) / np.where(tr.fitted == 0, 1, tr.fitted)
+        noise = float(np.std(resid[:-3])) * 100 if n > 6 else float(np.std(resid)) * 100
+        if abs(recent_gap) > max(4.0, 1.5 * noise):
+            momentum = recent_gap
+            head += (f" But the last 3 months are running {pct(recent_gap)} "
+                     f"{'above' if recent_gap > 0 else 'below'} that trend — momentum has "
+                     f"{'picked up' if recent_gap > 0 else 'slowed'}.")
+    if yoy is not None:
+        head += f" Versus the same months a year earlier: {'+' if yoy >= 0 else '−'}{pct(yoy)}."
+    raw = _complete_months(_monthly(data, m), last_day).dropna()
+    raw = raw[raw.index.isin(s.index)]
+    best = raw.idxmax() if len(raw) else s.idxmax()
+    worst = s.idxmin()
+    spike_best = [o for o in cl.outliers if o.date.to_period("M") == best]
+    head += f" Best month: {best.strftime('%b %Y')} ({fmt(raw.max() if len(raw) else s.max(), m, ds)}"
+    head += ", boosted by a one-off day)." if spike_best else ")."
+    if cl.outliers and any(o.date.to_period("M") in s.index for o in cl.outliers):
+        head += " One-off days are left out of the trend line."
     chart = {"type": "line", "labels": [i.strftime("%b %Y") for i in s.index],
-             "series": [{"name": label(m), "values": [round(float(v), 2) for v in s.values]},
-                        {"name": "Trend line", "values": [round(float(v), 2) for v in fit], "dashed": True}],
+             "series": [{"name": name, "values": [round(float(v), 2) for v in (raw.reindex(s.index).fillna(s).values)]},
+                        {"name": "Trend line", "values": [round(float(v), 2) for v in tr.fitted], "dashed": True}],
              "format": m.format, "title": "Monthly values"}
-    return [Insight("trend", score, head, {"pct_per_month": rate, "p_value": float(res.pvalue),
-                                           "r_squared": float(res.rvalue ** 2), "months": len(s),
-                                           "best_month": best.strftime("%b %Y"), "worst_month": worst.strftime("%b %Y")}, chart)]
+    return [Insight("trend", score, head, {
+        "pct_per_month": rate, "p_value": tr.p_value, "r_squared": tr.r_squared, "months": n,
+        "method": "Theil-Sen slope on log values + Mann-Kendall test" + (", deseasonalised" if tr.deseasonalised else ""),
+        "seasonal_strength": seas, "strong_seasonality": strong_season, "yoy_pct": yoy, "recent_vs_trend_pct": momentum,
+        "best_month": best.strftime("%b %Y"), "worst_month": worst.strftime("%b %Y"),
+        "excluded_days": [o.date.strftime("%d %b %Y") for o in cl.outliers]}, chart)]
 
 
 def detect_top_bottom(c: Context) -> list[Insight]:
@@ -369,11 +502,15 @@ def detect_top_bottom(c: Context) -> list[Insight]:
 
 
 def detect_forecast(c: Context, horizon: int = 3) -> list[Insight]:
+    """Backtested forecast: several models compete on recent history; the most accurate (or a blend) wins."""
     m, ds = c.metric, c.ds
     data = c.full
     if not len(data):
         return []
-    s = _complete_months(_monthly(data, m), data["_date"].max().date()).dropna()
+    cl = _cleaned(c)
+    last_day = data["_date"].max().date()
+    s = _complete_months(cl.monthly, last_day).dropna()
+    s = s[s.index <= pd.Period(last_day, "M")]
     if len(s) < 6:
         return []
     m_h = horizon
@@ -381,55 +518,80 @@ def detect_forecast(c: Context, horizon: int = 3) -> list[Insight]:
     hit = _re.search(r"next\s+(\d{1,2})\s+month", c.plan.question.lower())
     if hit:
         m_h = max(1, min(12, int(hit.group(1))))
-    try:
-        from statsmodels.tsa.holtwinters import ExponentialSmoothing
-        seasonal = "add" if len(s) >= 24 else None
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            model = ExponentialSmoothing(s.values, trend="add", damped_trend=True, seasonal=seasonal,
-                                         seasonal_periods=12 if seasonal else None).fit()
-        fc = model.forecast(m_h)
-        resid_sd = float(np.std(model.resid)) if len(model.resid) else 0.0
-        method = "exponential smoothing" + (" with seasonality" if seasonal else "")
-        # 15-23 months: not enough for a seasonal model, but if last year's shape repeats, reuse it
-        if not seasonal and len(s) >= 15:
-            v = s.values
-            lag_corr = np.corrcoef(v[12:], v[:-12])[0, 1] if len(v) - 12 >= 3 else 0
-            if lag_corr > 0.5:
-                ratio = v[-3:].sum() / v[-15:-12].sum() if v[-15:-12].sum() else 1.0
-                fc = np.array([v[-12 + h] * ratio for h in range(m_h)])
-                resid_sd = float(np.std(v[12:] - v[:-12] * ratio))
-                method = "same months last year x recent growth (seasonal pattern detected)"
-    except Exception:
-        x = np.arange(len(s))
-        res = stats.linregress(x, s.values)
-        fc = res.intercept + res.slope * np.arange(len(s), len(s) + m_h)
-        resid_sd = float(np.std(s.values - (res.intercept + res.slope * x)))
-        method = "linear trend"
-    if m.additive and (s.values >= 0).all():
-        fc = np.clip(np.asarray(fc, dtype=float), 0, None)
-    future = pd.period_range(s.index[-1] + 1, periods=m_h, freq="M")
-    lo = [float(v - 1.96 * resid_sd * np.sqrt(i + 1)) for i, v in enumerate(fc)]
-    hi = [float(v + 1.96 * resid_sd * np.sqrt(i + 1)) for i, v in enumerate(fc)]
-    total = float(np.sum(fc))
-    last3 = float(s.tail(m_h).sum())
-    change = (total - last3) / last3 * 100 if last3 else 0
-    first = future[0].strftime("%b %Y")
-    head = (f"Forecast: {label(m).lower()}{c.scope} for {first} is likely around {fmt(fc[0], m, ds)} "
-            f"(range {fmt(max(lo[0], 0), m, ds)}–{fmt(hi[0], m, ds)}).")
+    nonneg = bool((s.values >= 0).all())
+    nc = F.nowcast_month(cl.daily, cl.raw_daily, m)
+    steps = m_h + (1 if nc else 0)            # a month in progress is the first step
+    res = F.forecast(s.values, steps, nonneg=nonneg)
+    fc, lo, hi = res.values.copy(), res.low.copy(), res.high.copy()
+    seasonal_pattern = res.seasonal > 0.5 and F.seasonal_amplitude(s.values) > 0.1
+    future = pd.period_range(s.index[-1] + 1, periods=steps, freq="M")
+    if nc:
+        # blend the run-rate projection with the model, trusting run-rate more as the month fills up
+        w = nc.days_done / nc.days_total
+        fc[0] = w * nc.projected + (1 - w) * max(fc[0], nc.booked)
+        lo[0] = max(nc.booked, w * nc.low + (1 - w) * lo[0])
+        hi[0] = w * nc.high + (1 - w) * hi[0]
+    name = label(m)
+    head = ""
+    if nc:
+        head = (f"{future[0].strftime('%B %Y')} is on pace for about {fmt(fc[0], m, ds)} "
+                f"({fmt(nc.booked, m, ds)} booked in the first {nc.days_done} of {nc.days_total} days). ")
+        fut, f_v, f_lo, f_hi = future[1:], fc[1:], lo[1:], hi[1:]
+    else:
+        fut, f_v, f_lo, f_hi = future, fc, lo, hi
+    first = fut[0].strftime("%b %Y")
+    head += (f"Forecast: {name.lower()}{c.scope} for {first} is likely around {fmt(f_v[0], m, ds)} "
+             f"(80% range {fmt(max(f_lo[0], 0) if nonneg else f_lo[0], m, ds)}–{fmt(f_hi[0], m, ds)}).")
+    total = float(np.sum(f_v))
+    comp_txt, change = "", None
     if m_h > 1 and m.additive:
-        head += f" Next {m_h} months total ≈ {fmt(total, m, ds)}, {'+' if change >= 0 else '−'}{pct(change)} vs the last {m_h} months."
-    hist_tail = s.tail(12)
-    labels_ = [i.strftime("%b %Y") for i in hist_tail.index] + [f.strftime("%b %Y") for f in future]
-    actual = [round(float(v), 2) for v in hist_tail.values] + [None] * m_h
-    pred = [None] * (len(hist_tail) - 1) + [round(float(hist_tail.values[-1]), 2)] + [round(float(v), 2) for v in fc]
+        ly = [p - 12 for p in fut]
+        if seasonal_pattern and all(p in s.index for p in ly):
+            base, comp_txt = float(s.loc[ly].sum()), f"the same {m_h} months last year"
+        else:
+            base, comp_txt = float(s.tail(m_h).sum()), f"the last {m_h} months"
+        change = (total - base) / base * 100 if base else 0.0
+        head += f" Next {m_h} months total ≈ {fmt(total, m, ds)}, {'+' if change >= 0 else '−'}{pct(change)} vs {comp_txt}."
+    if res.wape is not None:
+        head += (f" Tested on the last {res.backtests} months, this method ({res.method}) was off by "
+                 f"{res.wape * 100:.1f}% on average — {res.accuracy_label} accuracy.")
+    excl = [o for o in cl.outliers if o.date.to_period("M") in s.index]
+    if excl:
+        head += f" The {_spike_note(excl, m, ds)} is left out of the model."
+    if seasonal_pattern and res.method_key.startswith(("snaive", "hw")) or (
+            seasonal_pattern and "same month last year" in res.method):
+        head += " A yearly seasonal pattern is built in."
+
+    hist_raw = _complete_months(_monthly(data, m), last_day).dropna().tail(12)
+    labels_ = [i.strftime("%b %Y") for i in hist_raw.index] + [f.strftime("%b %Y") for f in future]
+    k = len(hist_raw)
+    actual = [round(float(v), 2) for v in hist_raw.values] + [None] * steps
+    if nc:
+        actual[k] = round(nc.booked, 2)   # booked so far, shown as the last actual point
+    join = round(float(s.values[-1]), 2)
+    pred = [None] * (k - 1) + [join] + [round(float(v), 2) for v in fc]
+    low_s = [None] * (k - 1) + [join] + [round(float(max(v, 0) if nonneg else v), 2) for v in lo]
+    high_s = [None] * (k - 1) + [join] + [round(float(v), 2) for v in hi]
     chart = {"type": "line", "labels": labels_,
-             "series": [{"name": "Actual", "values": actual}, {"name": "Forecast", "values": pred, "dashed": True}],
-             "format": m.format, "title": "Actual and forecast"}
-    score = 0.9 if c.plan.intent == "forecast" else 0.3
+             "series": [{"name": "Actual", "values": actual},
+                        {"name": "Forecast", "values": pred, "dashed": True},
+                        {"name": "Likely low (80%)", "values": low_s, "band": True},
+                        {"name": "Likely high (80%)", "values": high_s, "band": True, "fill": "-1"}],
+             "format": m.format, "title": "Actual and forecast (shaded = 80% likely range)"}
+    score = 0.9 if c.plan.intent == "forecast" else (0.3 if res.wape is None or res.wape > 0.15 else 0.4)
     return [Insight("forecast", score, head, {
-        "method": method, "months": [f.strftime("%b %Y") for f in future],
-        "forecast": [float(v) for v in fc], "low": lo, "high": hi}, chart)]
+        "method": res.method, "method_key": res.method_key,
+        "months": [f.strftime("%b %Y") for f in fut],
+        "forecast": [float(v) for v in f_v], "low": [float(v) for v in f_lo], "high": [float(v) for v in f_hi],
+        "interval": "80%", "backtest_wape_pct": None if res.wape is None else res.wape * 100,
+        "backtest_bias_pct": None if res.bias is None else res.bias * 100,
+        "backtest_months": res.backtests, "accuracy": res.accuracy_label,
+        "models_compared": res.leaderboard, "seasonal_strength": res.seasonal,
+        "total_next_months": total if m.additive else None, "change_vs": comp_txt or None, "pct_change": change,
+        "excluded_days": [{"date": o.date.strftime("%d %b %Y"), "excess": o.excess} for o in excl],
+        "nowcast": None if not nc else {"month": nc.month.strftime("%b %Y"), "booked": nc.booked,
+                                        "projected": float(fc[0]), "low": float(lo[0]), "high": float(hi[0]),
+                                        "days_done": nc.days_done, "days_total": nc.days_total}}, chart)]
 
 
 def detect_compare(c: Context) -> list[Insight]:
@@ -476,20 +638,65 @@ def detect_target(c: Context) -> list[Insight]:
         tg = tg[tg[ds.dimensions[jd].column].isin(c.plan.filters[jd])]
     if tg.empty:
         return []
-    # pro-rate the target for partial months
-    days_in = sum(pd.Period(mo).days_in_month for mo in months)
-    days_cov = (p.end - p.start).days + 1
-    factor = min(1.0, days_cov / days_in)
-    target = float(tg[t["target_column"]].sum()) * factor
+    # pro-rate each month's target by the share of that month's normal business already covered
+    # (weekday-weighted: quiet weekends count for less than busy weekdays)
+    cl = _cleaned(c)
+    shares = {}
+    for mo in months:
+        per = pd.Period(mo)
+        ms, me = per.start_time.date(), per.end_time.date()
+        cs, ce = max(ms, p.start), min(me, p.end)
+        if ce < cs:
+            shares[mo] = 0.0
+        elif cs == ms and ce == me:
+            shares[mo] = 1.0
+        else:
+            within = F.weekday_weighted_share(cl.daily, ms, me, ce)
+            before = F.weekday_weighted_share(cl.daily, ms, me, cs - pd.Timedelta(days=1).to_pytimedelta()) if cs > ms else 0.0
+            shares[mo] = max(0.0, within - before)
+    mcol = t["month_column"]
+    tg = tg.assign(_share=tg[mcol].astype(str).map(shares).fillna(0.0))
+    tg = tg.assign(_t=tg[t["target_column"]] * tg["_share"])
+    target = float(tg["_t"].sum())
+    full_target = float(tg[t["target_column"]].sum())
     actual = _value(c.cur, m)
     gap = (actual - target) / target * 100 if target else 0
     status = "ahead of" if gap >= 0 else "behind"
     head = f"{label(m)}{c.scope} is {status} target in {p.label}: {fmt(actual, m, ds)} vs {fmt(target, m, ds)} ({'+' if gap >= 0 else '−'}{pct(gap)})."
+    if target and full_target and target < full_target * 0.999:
+        head += " (Target pro-rated by weekday pattern for the days covered.)"
+    spikes = _outliers_in(cl, p.start, p.end) if m.additive else []
+    underlying_gap = None
+    if spikes and target:
+        adj = actual - sum(o.excess for o in spikes)
+        underlying_gap = (adj - target) / target * 100
+        if (underlying_gap >= 0) != (gap >= 0) or abs(underlying_gap - gap) >= 3:
+            head += (f" Without the {_spike_note(spikes, m, ds)}, it would be "
+                     f"{'+' if underlying_gap >= 0 else '−'}{pct(underlying_gap)} vs target.")
+    # month in progress: where will we land?
+    projection = None
+    nc = F.nowcast_month(cl.daily, cl.raw_daily, m)
+    if nc and p.end == cl.raw_daily.index.max().date() and str(nc.month) in months:
+        rest = nc.projected - nc.booked
+        landing = actual + rest
+        lgap = (landing - full_target) / full_target * 100 if full_target else 0.0
+        projection = {"projected": landing, "full_target": full_target, "gap_pct": lgap,
+                      "low": actual + (nc.low - nc.booked), "high": actual + (nc.high - nc.booked)}
+        head += (f" On the current pace it lands at about {fmt(landing, m, ds)} vs the full target of "
+                 f"{fmt(full_target, m, ds)} ({'+' if lgap >= 0 else '−'}{pct(lgap)})")
+        need = full_target - actual
+        days_left = nc.days_total - nc.days_done
+        if need > 0 and days_left > 0:
+            typical_rest = rest / days_left
+            head += (f"; hitting it needs {fmt(need / days_left, m, ds)} a day for the last {days_left} days "
+                     f"vs a typical {fmt(typical_rest, m, ds)}.")
+        else:
+            head += "."
     chart = None
     if jd and jd in ds.dimensions:
         col = ds.dimensions[jd].column
         act = _by(c.cur, m, col)
-        tgt = tg.groupby(col)[t["target_column"]].sum() * factor
+        tgt = tg.groupby(col)["_t"].sum()
         both = pd.DataFrame({"actual": act, "target": tgt}).dropna()
         if len(both) > 1:
             both["gap"] = (both["actual"] - both["target"]) / both["target"] * 100
@@ -501,7 +708,9 @@ def detect_target(c: Context) -> list[Insight]:
                                 {"name": "Actual", "values": [round(float(v), 2) for v in both["actual"]]}],
                      "format": m.format, "title": f"Actual vs target by {jd}"}
     score = 0.9 if c.plan.intent == "target" else _clip(abs(gap) / 15) * 0.8
-    return [Insight("target", score, head, {"actual": actual, "target": target, "gap_pct": gap}, chart)]
+    return [Insight("target", score, head, {"actual": actual, "target": target, "gap_pct": gap,
+                                            "full_period_target": full_target, "projection": projection,
+                                            "underlying_gap_pct": underlying_gap}, chart)]
 
 
 DETECTORS = {
@@ -567,4 +776,8 @@ class InsightEngine:
         if plan.intent == "overview":
             # 'change' gives the context for everything else, keep it first
             ranked.sort(key=lambda x: (x.type != "change", -x.score))
+        else:
+            # the direct answer to the question always comes first
+            primary = {"anomaly": "anomaly"}.get(names[0], names[0])
+            ranked.sort(key=lambda x: (x.type != primary, -x.score))
         return ranked[:max_insights]
