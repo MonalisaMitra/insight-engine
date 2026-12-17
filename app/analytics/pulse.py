@@ -15,6 +15,7 @@ from dataclasses import asdict, dataclass, field
 import numpy as np
 import pandas as pd
 
+from . import forecasting as FC
 from .common import (GRAIN_NAME, fmt, is_pct_col, period_label, time_series, trim_partial_first)
 
 LOWER_BETTER = re.compile(r"(cost|expense|discount|churn|return|refund|complaint|defect|delay|cancel|lead.?time|"
@@ -24,7 +25,7 @@ INSIGHT_LABEL = {
     "pop": "Period over period change", "drivers": "Top drivers", "detractors": "Top detractors",
     "unusual": "Unusual change", "record_high": "Record high", "record_low": "Record low",
     "trend_change": "Trend change", "trend": "Current trend", "contributors": "Top contributors",
-    "concentration": "Concentrated contribution", "movers": "Biggest movers",
+    "concentration": "Concentrated contribution", "movers": "Biggest movers", "pace": "On pace for",
 }
 
 
@@ -203,10 +204,45 @@ def analyze(df: pd.DataFrame, m: Metric, grain: str | None = None, compare: str 
                            chart={"type": "bar", "title": "", "labels": [prev_name.split("(")[-1].rstrip(")"), cur_label.split(" to date")[0] + (" (to date)" if not full else "")],
                                   "series": [{"name": m.name, "data": [prev, cur]}], "format": "percent" if pf else "number"}))
 
+    # one-off days (a bulk order, a data glitch) can create or hide the whole change: show the change without them
+    additive_m = m.agg in ("sum", "count") or m.measure is None
+    cl = FC.clean_grain_series(df, m.date_col, m.measure, m.agg if m.measure else "count", grain, s) if additive_m else None
+    if cl and cl.outliers and delta is not None and cards and cards[0]["type"] == "pop":
+        dmin, dmax = df[m.date_col][cur_mask].min(), df[m.date_col][cur_mask].max()
+        pmin, pmax = df[m.date_col][prev_mask].min(), df[m.date_col][prev_mask].max()
+        oc = [o for o in cl.outliers if pd.notna(dmin) and dmin.normalize() <= o.date <= dmax]
+        op = [o for o in cl.outliers if pd.notna(pmin) and pmin.normalize() <= o.date <= pmax]
+        if oc or op:
+            adj_cur, adj_prev = cur - sum(o.excess for o in oc), prev - sum(o.excess for o in op)
+            if adj_prev:
+                adj = (adj_cur - adj_prev) / abs(adj_prev)
+                if pct is None or abs(adj - pct) >= 0.03:
+                    o = (oc or op)[0]
+                    cards[0]["text"] += (f" Excluding a one-off day on {o.date:%d %b %Y} ({'+' if o.excess >= 0 else ''}{F(o.excess)} vs a normal day)"
+                                         f" in the {'current' if oc else 'earlier'} period, the underlying change is **{_chg(adj)}**.")
+                    cards[0]["underlying_pct"] = adj
+
+    # period in progress: project where it lands
+    if not full and additive_m and cl is not None and cl.daily_raw is not None and grain != "D":
+        p_start = df[m.date_col][cur_mask].min().to_period(PERIOD[grain]).start_time
+        p_end = p_start.to_period(PERIOD[grain]).end_time.normalize()
+        nc = FC.nowcast(cl.daily_clean, cl.daily_raw, p_start, p_end)
+        if nc:
+            ref = _value(df[(df[m.date_col] >= (p_start.to_period(PERIOD[grain]) - 1).start_time) & (df[m.date_col] < p_start)], m)
+            vs = (nc.projected - ref) / abs(ref) if ref else None
+            cards.append(_card("pace", f"{m.name} is on pace for {F(nc.projected)} this {gname}",
+                               f"With **{F(nc.booked)}** booked in the first {nc.days_done} of {nc.days_total} days and a typical day for each "
+                               f"remaining weekday, {period_label(p_start, grain)} should land around **{F(nc.projected)}** "
+                               f"(likely {F(nc.low)} – {F(nc.high)})" + (f", {_chg(vs)} vs the full previous {gname}." if vs is not None else "."),
+                               0.7, None, _sent(vs, m.polarity) if vs is not None else "neutral"))
+
     comp = _complete(s, full).dropna()
+    # the trend card is judged without one-off days; unusual / record cards keep the raw values on purpose
+    comp_t = _complete(cl.series, full).dropna() if cl is not None else comp
     # 2. unusual change (last complete period vs trend-based expectation)
     if len(comp) >= 8:
-        hist = comp.iloc[-25:-1]
+        # expectation from history without one-off days (a past spike must not make a normal period look low)
+        hist = comp_t.reindex(comp.index).fillna(comp).iloc[-25:-1]
         x = np.arange(len(hist))
         coef = np.polyfit(x, hist.values.astype(float), 1)
         fit = np.polyval(coef, x)
@@ -250,13 +286,14 @@ def analyze(df: pd.DataFrame, m: Metric, grain: str | None = None, compare: str 
                                f"{period_label(prior.idxmin(), grain)} ({F(prior.min())}).", 0.8, ch, _sent(-1, m.polarity)))
 
     # 4. trend change / current trend
-    if len(comp) >= 6:
-        k = min(6, len(comp) // 2)
-        rec, bef = comp.iloc[-k:], comp.iloc[-2 * k:-k]
-        mean_ = abs(float(comp.iloc[-2 * k:].mean())) or 1.0
-        s_rec = np.polyfit(np.arange(k), rec.values.astype(float), 1)[0] / mean_
-        s_bef = np.polyfit(np.arange(len(bef)), bef.values.astype(float), 1)[0] / mean_ if len(bef) >= 3 else None
-        win = comp.iloc[-2 * k:]
+    if len(comp_t) >= 6:
+        k = min(6, len(comp_t) // 2)
+        rec, bef = comp_t.iloc[-k:], comp_t.iloc[-2 * k:-k]
+        mean_ = abs(float(comp_t.iloc[-2 * k:].mean())) or 1.0
+        # Theil-Sen: one odd period cannot swing the slope the way a least-squares line can
+        s_rec = FC.theil_sen(np.arange(k, dtype=float), rec.values.astype(float))[0] / mean_
+        s_bef = FC.theil_sen(np.arange(len(bef), dtype=float), bef.values.astype(float))[0] / mean_ if len(bef) >= 3 else None
+        win = comp_t.iloc[-2 * k:]
         fit_rec = np.polyval(np.polyfit(np.arange(k), rec.values.astype(float), 1), np.arange(k))
         ch = {"type": "line", "title": "", "labels": [period_label(i, grain) for i in win.index], "format": "percent" if pf else "number",
               "series": [{"name": m.name, "data": [float(a) for a in win.values]},
@@ -269,7 +306,7 @@ def analyze(df: pd.DataFrame, m: Metric, grain: str | None = None, compare: str 
                                0.72, ch, _sent(s_rec, m.polarity)))
         else:
             cards.append(_card("trend", f"{m.name} is {direction} over the last {k} {gname}s",
-                               f"Over the last {k} complete {gname}s, {m.name} has been {direction}"
+                               f"Over the last {k} comp_tlete {gname}s, {m.name} has been {direction}"
                                + (f", changing about **{s_rec:+.1%} per {gname}**." if direction != "flat" else " with no clear direction."),
                                0.42 + min(abs(s_rec) * 3, 0.2), ch, _sent(s_rec, m.polarity) if direction != "flat" else "neutral"))
 

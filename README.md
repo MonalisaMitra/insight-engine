@@ -52,6 +52,16 @@ On first start, a demo retail database is registered as a normal connection, so 
 3. **Intent model:** TF-IDF (word + character n-grams) and logistic regression over 14 intents, trained on about 4,700 generated questions. It retrains on every 👍 and *Fix interpretation*.
 4. **Planner + analytics:** pandas and scikit-learn (regression, random-forest drivers, isolation forest, backtested forecasts) with template-written insights.
 
+### Forecasts and trends (`app/analytics/forecasting.py`)
+
+- **One-off days are taken out first.** A bulk order or data glitch is found at day level and replaced by a typical day for that weekday, so it can't bend the trend or the forecast. Spikes that recur about a year apart (Black Friday, Diwali) are seasonal and are kept.
+- **Models compete on your own history.** Last value, drift, moving average, exponential smoothing, damped trend, Theta, robust growth, same period last season (× growth), 4-season average, trend + seasonal ridge and Holt-Winters each forecast the last 10 periods from the data before them. The most accurate wins, or a blend of the best three when it is about as good. The answer shows the backtested error and the runners-up.
+- **Honest ranges.** The 80% range comes from the errors the chosen method actually made in the backtest.
+- **Periods in progress.** "This month" gets a run-rate projection: booked so far + a typical day for each remaining weekday (forecast KPI and a Pulse *On pace for* card).
+- **Robust trends.** Theil-Sen slope with a Mann-Kendall significance test, seasonal pattern removed first when strong. Pulse shows the underlying change when a one-off day distorts period-over-period.
+
+`python tools/benchmark_forecast.py` re-runs a holdout test on the demo data (forecast error 16.8% → 15.8%; monthly 16.1% → 14.4%; monthly 80% ranges now cover 75% of outcomes instead of 57%). On data with steady growth and a one-off bulk order, error fell from 12.2% to 3.8%.
+
 ## Optional AI layer (Ollama Cloud, Qwen or any OpenAI-compatible API)
 
 Insight Engine works without any LLM. If you set `AI_API_KEY`, `AI_BASE_URL` and `AI_MODEL` (for example Ollama Cloud: `https://ollama.com/v1` and `deepseek-v4.1-flash`), three extras switch on:

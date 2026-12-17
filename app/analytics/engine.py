@@ -9,6 +9,7 @@ import pandas as pd
 from sklearn.ensemble import IsolationForest, RandomForestRegressor
 from sklearn.linear_model import Ridge
 
+from . import forecasting as FC
 from .common import (GRAIN_NAME, plural_unit, trim_partial_first, Result, aggregate, apply_filters, auto_grain, b, df_to_table, fmt, fmt_change,
                      group_agg, is_pct_col, last_period_partial, measure_label, pct, period_label, time_series)
 
@@ -94,10 +95,24 @@ def breakdown_insights(s: pd.Series, dim: str, mlabel: str, agg: str, pct_fmt: b
     return out
 
 
-def trend_insights(s: pd.Series, grain: str, mlabel: str, pct_fmt: bool, partial: bool) -> list[str]:
+def trend_stats(full: pd.Series, grain: str):
+    """Robust trend on a series of complete periods: Theil-Sen slope + Mann-Kendall test, seasonal pattern
+    removed first when it is strong. Returns (TrendResult, strong_season) or (None, False)."""
+    full = full.dropna()
+    if len(full) < 4:
+        return None, False
+    period = FC.SEASON.get(grain, 1)
+    v = full.values.astype(float)
+    strong = FC.seasonal_strength(v, period) > 0.5 and FC.seasonal_amplitude(v, period) > 0.1
+    return FC.robust_trend(v, period, deseasonalise=strong and len(v) >= period + 4), strong
+
+
+def trend_insights(s: pd.Series, grain: str, mlabel: str, pct_fmt: bool, partial: bool,
+                   clean: pd.Series | None = None, outliers: list | None = None) -> list[str]:
     out = []
     full = s.iloc[:-1] if partial and len(s) > 3 else s
     full = full.dropna()
+    cfull = clean.reindex(full.index) if clean is not None else full
     if len(full) < 2:
         return out
     gname = GRAIN_NAME[grain]
@@ -108,19 +123,22 @@ def trend_insights(s: pd.Series, grain: str, mlabel: str, pct_fmt: bool, partial
     pk, tr = full.idxmax(), full.idxmin()
     out.append(f"Peak {gname}: {b(period_label(pk, grain))} at {fmt(full.max(), pct_fmt)}; "
                f"lowest: {b(period_label(tr, grain))} at {fmt(full.min(), pct_fmt)}.")
-    if len(full) >= 4:
-        x = np.arange(len(full))
-        y = full.values.astype(float)
-        slope, inter = np.polyfit(x, y, 1)
-        fit = slope * x + inter
-        r2 = 1 - ((y - fit) ** 2).sum() / max(((y - y.mean()) ** 2).sum(), 1e-9)
-        per = slope / abs(y.mean()) if y.mean() else 0
-        direction = "upward" if slope > 0 else "downward"
-        strength = "steady" if r2 > 0.6 else ("moderate" if r2 > 0.3 else "noisy, weak")
-        out.append(f"Overall a {strength} {direction} trend: about {b(f'{per:+.1%}')} per {gname} (fit R² {r2:.2f}).")
+    tr, strong = trend_stats(cfull, grain)
+    if tr is not None:
+        direction = "upward" if tr.slope > 0 else "downward"
+        strength = "steady" if tr.p_value < 0.05 else ("moderate" if tr.p_value < 0.2 else "noisy, weak")
+        out.append(f"Overall a {strength} {direction} trend: about {b(f'{tr.pct_per_period:+.1%}')} per {gname}"
+                   + (", after taking out the seasonal pattern" if tr.deseasonalised else "")
+                   + (" (outlier-resistant slope; statistically significant)." if tr.p_value < 0.05
+                      else " (outlier-resistant slope; not statistically significant — read it as a tendency)."))
+    outs = [o for o in (outliers or []) if full.index[0] <= o.date]
+    if outs:
+        o = outs[0]
+        out.append(f"A one-off day on {b(o.date.strftime('%d %b %Y'))} ({'+' if o.excess >= 0 else ''}{fmt(o.excess, pct_fmt)} vs a normal day) "
+                   f"is left out of the trend and momentum figures.")
     if len(full) >= 6:
         k = 3
-        recent, prev = full.iloc[-k:].mean(), full.iloc[-2 * k:-k].mean()
+        recent, prev = cfull.iloc[-k:].mean(), cfull.iloc[-2 * k:-k].mean()
         m = pct(recent, prev)
         if m is not None:
             word = "accelerating" if m > 0.05 else ("slowing" if m < -0.05 else "flat")
@@ -366,10 +384,16 @@ def do_trend(plan, table, catalog) -> Result:
             sv = time_series(df[df[dim] == v], dc, m, a, grain).reindex(s.index)
             series.append({"name": str(v), "data": _clean(sv.values)})
     r.charts.append(line_chart(f"{mlabel} by {GRAIN_NAME[grain]}" + (f" — top {len(series)} {dim}" if dim else ""), labels, series, pf))
-    r.insights = trend_insights(s, grain, mlabel, pf, partial)
+    cl = FC.clean_grain_series(df, dc, m, a, grain, s)
+    r.insights = trend_insights(s, grain, mlabel, pf, partial, cl.series, cl.outliers)
     full = s.iloc[:-1] if partial else s
     ch = pct(full.iloc[-1], full.iloc[0]) if len(full) > 1 else None
-    direction = "up" if (ch or 0) > 0.02 else ("down" if (ch or 0) < -0.02 else "flat")
+    tr, _ = trend_stats(cl.series.reindex(full.index), grain)
+    if tr is not None:
+        # direction from the robust trend, not from two end points that may be a spike or a seasonal peak
+        direction = "flat" if (tr.p_value >= 0.2 or abs(tr.pct_per_period) < 0.002) else ("up" if tr.slope > 0 else "down")
+    else:
+        direction = "up" if (ch or 0) > 0.02 else ("down" if (ch or 0) < -0.02 else "flat")
     r.headline = f"{mlabel} is {b({'up': 'trending up', 'down': 'trending down', 'flat': 'broadly flat'}[direction])} " \
                  f"over {len(full)} {GRAIN_NAME[grain]}s" + (f" ({'; '.join(desc)})" if desc else "") + "."
     if dim and len(series) > 1:
@@ -721,58 +745,9 @@ def do_anomaly(plan, table, catalog) -> Result:
     return r
 
 
-def _forecast_series(s: pd.Series, grain: str, h: int):
-    """Small model-selection loop: naive, linear trend, trend + seasonality (Ridge). Picks lowest backtest MAE."""
-    y = s.values.astype(float)
-    n = len(y)
-    period = {"M": 12, "Q": 4, "W": 52, "D": 7, "Y": 1}[grain]
-
-    def feats(idx_ts, t):
-        X = [t, t ** 2 / max(n, 1)]
-        cols = np.column_stack(X)
-        if period > 1 and n >= 2 * period:
-            key = {"M": idx_ts.month, "Q": idx_ts.quarter, "W": idx_ts.isocalendar().week.values.astype(int) % 52,
-                   "D": idx_ts.dayofweek}[grain]
-            dummies = np.eye(period)[np.asarray(key) % period]
-            cols = np.column_stack([cols, dummies])
-        return cols
-
-    def fit_predict(kind, y_tr, idx_tr, idx_fut):
-        t_tr = np.arange(len(y_tr), dtype=float)
-        t_fu = np.arange(len(y_tr), len(y_tr) + len(idx_fut), dtype=float)
-        if kind == "naive":
-            k = min(3, len(y_tr))
-            return np.repeat(y_tr[-k:].mean(), len(idx_fut))
-        if kind == "trend":
-            c = np.polyfit(t_tr, y_tr, 1)
-            return np.polyval(c, t_fu)
-        Xtr, Xfu = feats(idx_tr, t_tr), feats(idx_fut, t_fu)
-        if Xtr.shape[1] != Xfu.shape[1]:
-            return np.polyval(np.polyfit(t_tr, y_tr, 1), t_fu)
-        return Ridge(alpha=1.0).fit(Xtr, y_tr).predict(Xfu)
-
-    kinds = ["naive", "trend"] + (["seasonal"] if period > 1 and n >= 2 * period else [])
-    test = max(2, min(h, n // 4))
-    scores = {}
-    for k in kinds:
-        if n - test < 3:
-            scores[k] = np.inf
-            continue
-        p = fit_predict(k, y[:-test], s.index[:-test], s.index[-test:])
-        scores[k] = float(np.mean(np.abs(p - y[-test:])))
-    best = min(scores, key=scores.get)
-    freq = {"M": "MS", "Q": "QS", "W": "W-MON", "D": "D", "Y": "YS"}[grain]
-    fut_idx = pd.date_range(s.index[-1], periods=h + 1, freq=freq)[1:]
-    pred = fit_predict(best, y, s.index, fut_idx)
-    in_p = fit_predict(best, y[:-test], s.index[:-test], s.index[-test:]) if n - test >= 3 else y[-test:]
-    resid_sd = float(np.std(y[-test:] - in_p)) or float(np.std(y)) * 0.1
-    if (y >= 0).all():
-        pred = np.clip(pred, 0, None)
-    mape = float(np.mean(np.abs((y[-test:] - in_p) / np.where(y[-test:] == 0, np.nan, y[-test:])))) if n - test >= 3 else None
-    return fut_idx, pred, resid_sd, best, mape
-
-
 def do_forecast(plan, table, catalog) -> Result:
+    """Backtested forecast: several models compete on recent history; the most accurate (or a blend) wins.
+    One-off days are taken out first; a period in progress gets a run-rate nowcast."""
     prof = table.profile
     df, desc = apply_filters(table.df, plan, prof, skip_time=True)
     r = Result(filters_applied=desc)
@@ -788,49 +763,100 @@ def do_forecast(plan, table, catalog) -> Result:
     h = plan.horizon[0] if plan.horizon else h_default
     if plan.horizon and plan.horizon[1] == "Y" and grain == "M":
         h = 12 * plan.horizon[0]
-    s = trim_partial_first(df, dc, grain, time_series(df, dc, m, a, grain))
-    if last_period_partial(df, dc, grain, s):
-        s = s.iloc[:-1]
+    s_all = trim_partial_first(df, dc, grain, time_series(df, dc, m, a, grain))
+    partial = last_period_partial(df, dc, grain, s_all)
+    s = s_all.iloc[:-1] if partial else s_all
     s = s.fillna(0) if a in ("sum", "count") else s.interpolate()
     if len(s) < 6:
         r.headline = f"Need at least 6 {GRAIN_NAME[grain]}s of history to forecast; this data has {len(s)}."
         return r
-    fut, pred, sd, kind, mape = _forecast_series(s, grain, h)
+    additive = a in ("sum", "count")
+    cl = FC.clean_grain_series(df, dc, m, a, grain, s)
+    nonneg = bool((s >= 0).all())
+    res = FC.forecast(cl.series.values, h, grain, nonneg=nonneg)
+    pred, lo, hi = res.values, res.low, res.high
+    freq = {"M": "MS", "Q": "QS", "W": "W-MON", "D": "D", "Y": "YS"}[grain]
+    fut = pd.date_range(s.index[-1], periods=h + 1, freq=freq)[1:]
     mlabel = measure_label(m, a)
+    gname = GRAIN_NAME[grain]
+
+    # a period in progress: where will it land?
+    nc = None
+    if partial and additive and cl.daily_raw is not None:
+        p_start = s_all.index[-1]
+        p_end = (pd.Period(p_start, {"W": "W-SUN", "M": "M", "Q": "Q", "Y": "Y"}[grain]).end_time.normalize()
+                 if grain != "D" else p_start)
+        nc = FC.nowcast(cl.daily_clean, cl.daily_raw, p_start, p_end)
+        if nc:
+            # the period in progress is covered by the nowcast; forecast the h periods after it
+            res = FC.forecast(cl.series.values, h + 1, grain, nonneg=nonneg)
+            pred, lo, hi = res.values[1:], res.low[1:], res.high[1:]
+            fut = pd.date_range(p_start, periods=h + 1, freq=freq)[1:]
+
     hist = s.iloc[-max(24, h * 3):]
     labels = [period_label(i, grain) for i in hist.index] + [period_label(i, grain) for i in fut]
     nh = len(hist)
-    band = 1.28 * sd * np.sqrt(np.arange(1, h + 1))
     pad = [None] * (nh - 1)
-    r.charts.append({"type": "line", "title": f"{mlabel}: actuals and {h}-{GRAIN_NAME[grain]} forecast", "labels": labels, "format": "number",
+    join = float(hist.iloc[-1])
+    lo_c = np.clip(lo, 0, None) if nonneg else lo
+    r.charts.append({"type": "line", "title": f"{mlabel}: actuals and {h}-{gname} forecast", "labels": labels, "format": "number",
                      "series": [{"name": "Actual", "data": _clean(hist.values) + [None] * h},
-                                {"name": "Forecast", "data": pad + [float(hist.iloc[-1])] + _clean(pred), "style": "dashed"},
-                                {"name": "80% range (high)", "data": pad + [float(hist.iloc[-1])] + _clean(pred + band), "style": "band_upper"},
-                                {"name": "80% range (low)", "data": pad + [float(hist.iloc[-1])] + _clean(np.clip(pred - band, 0, None) if (s >= 0).all() else pred - band), "style": "band_lower"}]})
-    nxt = pred.sum() if a in ("sum", "count") else pred.mean()
-    prev = s.iloc[-h:].sum() if a in ("sum", "count") else s.iloc[-h:].mean()
+                                {"name": "Forecast", "data": pad + [join] + _clean(pred), "style": "dashed"},
+                                {"name": "80% range (high)", "data": pad + [join] + _clean(hi), "style": "band_upper"},
+                                {"name": "80% range (low)", "data": pad + [join] + _clean(lo_c), "style": "band_lower"}]})
+    nxt = pred.sum() if additive else pred.mean()
+    prev = s.iloc[-h:].sum() if additive else s.iloc[-h:].mean()
     ch = pct(nxt, prev)
     yoy = None
-    if grain == "M" and len(s) >= 12 + h:
-        yoy_prev = s.iloc[-12:-12 + h].sum() if -12 + h != 0 else s.iloc[-12:].sum()
-        yoy = pct(nxt, yoy_prev) if a in ("sum", "count") else None
-    word = "Total" if a in ("sum", "count") else "Average"
-    unit = plural_unit(h, GRAIN_NAME[grain])
-    r.headline = f"Forecast: {b(fmt(nxt))} {mlabel.lower()} over the next {unit} " \
-                 f"({fmt_change(ch)} vs the previous {unit})."
-    r.kpis = [{"label": f"Next {unit} ({word.lower()})", "value": fmt(nxt), "delta": fmt_change(ch), "delta_dir": "up" if (ch or 0) > 0 else "down"},
-              {"label": f"Next {GRAIN_NAME[grain]}", "value": fmt(pred[0]), "sub": period_label(fut[0], grain)},
-              {"label": "Backtest accuracy", "value": f"{max(0, 1 - mape):.0%}" if mape is not None and not np.isnan(mape) else "–", "sub": "1 − MAPE"}]
-    model_name = {"naive": "recent-average baseline", "trend": "linear trend", "seasonal": "trend + seasonality (ridge regression)"}[kind]
-    r.insights.append(f"Model chosen automatically by backtest: {b(model_name)}.")
-    r.insights.append(f"Next {GRAIN_NAME[grain]} ({period_label(fut[0], grain)}): about {b(fmt(pred[0]))}, likely between {fmt(max(pred[0] - band[0], 0) if (s >= 0).all() else pred[0] - band[0])} and {fmt(pred[0] + band[0])}.")
-    if yoy is not None:
-        r.insights.append(f"Compared with the same {h} months a year earlier: {fmt_change(yoy)}.")
+    period = FC.SEASON.get(grain, 1)
+    if additive and grain in ("M", "Q", "W") and len(s) >= period + h:
+        ly = s.iloc[len(s) - period: len(s) - period + h]
+        if len(ly) == h:
+            yoy = pct(nxt, ly.sum())
+    word = "Total" if additive else "Average"
+    unit = plural_unit(h, gname)
+    if res.seasonal_used and yoy is not None:
+        r.headline = f"Forecast: {b(fmt(nxt))} {mlabel.lower()} over the next {unit} " \
+                     f"({fmt_change(yoy)} vs the same {unit} a year earlier)."
+    else:
+        r.headline = f"Forecast: {b(fmt(nxt))} {mlabel.lower()} over the next {unit} " \
+                     f"({fmt_change(ch)} vs the previous {unit})."
+    acc = f"{max(0.0, 1 - res.wape):.0%}" if res.wape is not None else "–"
+    r.kpis = [{"label": f"Next {unit} ({word.lower()})", "value": fmt(nxt), "delta": fmt_change(yoy if res.seasonal_used and yoy is not None else ch),
+               "delta_dir": "up" if ((yoy if res.seasonal_used and yoy is not None else ch) or 0) > 0 else "down"},
+              {"label": f"Next {gname}", "value": fmt(pred[0]), "sub": period_label(fut[0], grain)},
+              {"label": "Backtest accuracy", "value": acc,
+               "sub": f"tested on last {res.backtests} {gname}s" if res.backtests else "not enough history to test"}]
+    if nc:
+        r.kpis.insert(0, {"label": f"This {gname} (on pace)", "value": fmt(nc.projected), "sub": f"{fmt(nc.booked)} booked so far"})
+        r.insights.append(f"{period_label(s_all.index[-1], grain)} is in progress: {b(fmt(nc.booked))} booked in the first "
+                          f"{nc.days_done} of {nc.days_total} days, on pace for about {b(fmt(nc.projected))} "
+                          f"(likely {fmt(nc.low)}–{fmt(nc.high)}).")
+    if res.wape is not None:
+        r.insights.append(f"Model chosen by backtest: {b(res.method)}. Tested on the last {res.backtests} {gname}s it was off by "
+                          f"{res.wape:.1%} on average — {b(res.accuracy_label)} accuracy.")
+        others = [x for x in res.leaderboard if x["model"] != ("blend of the top 3" if res.method.startswith("blend") else res.method)][:2]
+        if others:
+            r.insights.append("Also tested: " + "; ".join(f"{x['model']} ({x['error_pct']:.1f}% error)" for x in others) + ".")
+    else:
+        r.insights.append(f"Model: {b(res.method)} (not enough history to backtest).")
+    r.insights.append(f"Next {gname} ({period_label(fut[0], grain)}): about {b(fmt(pred[0]))}, likely between "
+                      f"{fmt(lo_c[0])} and {fmt(hi[0])} (80% range from past forecast errors).")
+    if yoy is not None and not res.seasonal_used:
+        r.insights.append(f"Compared with the same {unit} a year earlier: {fmt_change(yoy)}.")
+    elif res.seasonal_used:
+        r.insights.append(f"A repeating seasonal pattern is built into the forecast; vs the previous {unit}: {fmt_change(ch)}.")
+    excl = cl.outliers
+    if excl:
+        o = excl[0]
+        more = f" and {len(excl) - 1} other one-off day{'s' if len(excl) > 2 else ''}" if len(excl) > 1 else ""
+        r.insights.append(f"Left out of the model: a one-off day on {b(o.date.strftime('%d %b %Y'))} "
+                          f"({'+' if o.excess >= 0 else ''}{fmt(o.excess)} vs a normal day){more}. Recurring events such as yearly sales peaks are kept.")
     pk = int(np.argmax(pred))
-    r.insights.append(f"Highest forecast {GRAIN_NAME[grain]}: {b(period_label(fut[pk], grain))} ({fmt(pred[pk])}).")
+    r.insights.append(f"Highest forecast {gname}: {b(period_label(fut[pk], grain))} ({fmt(pred[pk])}).")
     r.insights.append("Forecasts assume past patterns continue. Promotions, price changes or market shocks are not modelled.")
     r.table = df_to_table(pd.DataFrame({"Period": [period_label(i, grain) for i in fut], "Forecast": _clean(pred),
-                                        "Low (80%)": _clean(pred - band), "High (80%)": _clean(pred + band)}))
+                                        "Low (80%)": _clean(lo_c), "High (80%)": _clean(hi)}))
     return r
 
 
