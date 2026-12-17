@@ -42,6 +42,7 @@ Run the tests: `pytest -q`. They check that the engine finds the patterns plante
 | `app/timeparse.py` | "last quarter", "Q2 2026", "last 30 days", "this year vs last year" → date ranges |
 | `app/question_engine.py` | Question → plan (intent, metric, group by, filters, period). Logs unclear questions |
 | `app/insight_engine.py` | The 8 checks, scoring and ranking |
+| `app/forecasting.py` | Spike cleaning, backtested model tournament, forecast ranges, month-in-progress nowcast, robust trend |
 | `app/formatting.py` | ₹ / L / Cr formatting and sentence helpers |
 | `app/core.py` | Ties it together: `ask()`, `overview()`, `run_metric()` |
 | `app/mcp_server.py` | MCP tools |
@@ -55,16 +56,27 @@ Each check answers one simple question:
 
 | Check | Question | Method |
 |---|---|---|
-| `change` | What happened? | This period vs previous; flags it as seasonal if the same move happened a year earlier |
+| `change` | What happened? | This period vs previous; flags it as seasonal if the same move happened a year earlier; gives the underlying change when a one-off day distorts it; says whether the move is within the normal period-to-period range |
 | `drivers` | Why? | Splits the change by every dimension, finds the segment that moved out of proportion; says when a change is broad-based; names the biggest segment pulling the other way |
 | `anomaly` | Anything strange? | Robust z-score (median + MAD) on daily values, adjusted for weekday patterns; names the segment behind the spike |
-| `trend` | Which way is it going? | Linear regression on monthly totals; only reports it if p < 0.05 |
+| `trend` | Which way is it going? | Outlier-resistant Theil-Sen slope (compound % per month) + Mann-Kendall test, one-off days removed, seasonality removed when strong; adds year-over-year change and flags when recent months break away from the trend |
 | `top_bottom` | Who matters most? | Ranking + share of total + top-3 concentration risk |
-| `forecast` | What's next? | Holt-Winters exponential smoothing; with 15–23 months and a repeating yearly shape, uses last year's months × recent growth |
+| `forecast` | What's next? | Up to 11 models (naive, drift, moving average, SES, damped Holt, Theta, robust growth, seasonal naive, seasonal naive × growth, Holt-Winters add/mul) compete in a rolling backtest over the last 10 months; the best model or a blend of the top 3 wins. 80% ranges come from the errors actually made in the backtest. One-off days are removed first. A month in progress gets a run-rate nowcast |
 | `compare` | How do segments compare? | % change per segment, best vs worst |
-| `target` | Are we on track? | Actual vs a target table from **another source**, pro-rated for partial months |
+| `target` | Are we on track? | Actual vs a target table from **another source**, pro-rated by weekday pattern for partial months; projects month-end landing and the daily run-rate needed; shows the gap without one-off days |
 
-Every finding gets `score = impact × confidence × novelty`. The check that directly answers the question gets a boost, one insight per type is kept, and the top 4 are returned.
+Every finding gets `score = impact × confidence × novelty`. The check that directly answers the question always comes first, one insight per type is kept, and the top 4 are returned.
+
+### Forecast accuracy
+
+`python scripts/benchmark_forecast.py 12` simulates fresh datasets up to Jan 2027, gives the engine data only up to Oct 2026, and scores the Nov–Jan forecast against what actually happened (9 series × 12 datasets):
+
+| | Previous engine | Current engine |
+|---|---|---|
+| Average forecast error (WAPE) | 10.1% | **3.0%** |
+| Range coverage | 98% for a 95% range (ranges ~3× wider than needed) | 86% for an 80% range |
+
+Every forecast answer also reports its own backtested error, the models compared, and any one-off days left out.
 
 ## Connecting your own data
 
