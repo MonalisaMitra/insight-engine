@@ -759,8 +759,10 @@ li.tone { list-style: none; margin-left: -20px; padding: 6px 10px 6px 14px; marg
 li.tone::before, p.tone::before, .finding.tone::before, .trail .tsum.tone::before, .minsight.tone::before { content: ""; position: absolute; left: 0; top: 6px; bottom: 6px; width: 3px; border-radius: 3px; background: var(--border-strong); }
 .tone-good.lv1 { background: color-mix(in srgb, var(--good-bg) 45%, transparent); } .tone-good.lv2 { background: color-mix(in srgb, var(--good-bg) 75%, transparent); } .tone-good.lv3 { background: var(--good-bg); }
 .tone-bad.lv1 { background: color-mix(in srgb, var(--bad-bg) 45%, transparent); } .tone-bad.lv2 { background: color-mix(in srgb, var(--bad-bg) 75%, transparent); } .tone-bad.lv3 { background: var(--bad-bg); }
-.tone-good::before { background: var(--good) !important; } .tone-bad::before { background: var(--bad) !important; }
-.tone-bad.lv3::before { animation: alertBar 2.2s ease-in-out infinite; }
+/* the coloured side bar: only on text lines, never on cards (cards use ::before for their hover glow) */
+:is(li, p, .finding, .tsum, .minsight).tone-good::before { background: var(--good); }
+:is(li, p, .finding, .tsum, .minsight).tone-bad::before { background: var(--bad); }
+:is(li, p, .finding, .tsum, .minsight).tone-bad.lv3::before { animation: alertBar 2.2s ease-in-out infinite; }
 @keyframes alertBar { 50% { opacity: .35; } }
 p.tone { padding: 6px 10px 6px 14px; margin: 0 0 6px; }
 .summary-box p.tone { margin-bottom: 6px; }
@@ -769,8 +771,12 @@ p.tone { padding: 6px 10px 6px 14px; margin: 0 0 6px; }
 .finding.tone { padding-left: 14px; padding-right: 10px; border-radius: 0; }
 .finding.tone::before { top: 10px; bottom: 10px; }
 .brief ul.plain li.tone { margin-left: -18px; }
-.icard.tone-good { border-color: color-mix(in srgb, var(--good) 35%, var(--border)); background: linear-gradient(180deg, var(--good-bg), var(--surface) 70%); }
-.icard.tone-bad { border-color: color-mix(in srgb, var(--bad) 35%, var(--border)); background: linear-gradient(180deg, var(--bad-bg), var(--surface) 70%); }
+.icard.good { border-color: color-mix(in srgb, var(--good) 35%, var(--border)); background: linear-gradient(180deg, var(--good-bg), var(--surface) 70%); }
+.icard.bad { border-color: color-mix(in srgb, var(--bad) 35%, var(--border)); background: linear-gradient(180deg, var(--bad-bg), var(--surface) 70%); }
+/* hover: a lighter wash, never a darker one */
+.icard.good::before { background: radial-gradient(260px circle at var(--mx, 50%) var(--my, 50%), rgba(255, 255, 255, .55), transparent 70%) !important; }
+.icard.bad::before { background: radial-gradient(260px circle at var(--mx, 50%) var(--my, 50%), rgba(255, 255, 255, .55), transparent 70%) !important; }
+[data-theme="dark"] .icard.good::before, [data-theme="dark"] .icard.bad::before { background: radial-gradient(260px circle at var(--mx, 50%) var(--my, 50%), rgba(255, 255, 255, .06), transparent 70%) !important; }
 
 /* metric and forecast cards: coloured edge and tint by direction, stronger for bigger moves */
 .mcard.good, .fc-card.good { border-left: 4px solid var(--good); }

@@ -188,7 +188,7 @@ function metricTile(p, title) {
 }
 function insightCard(c) {
   const el = document.createElement("div");
-  el.className = `icard ${c.sentiment} tone-${c.sentiment === "good" ? "good" : c.sentiment === "bad" ? "bad" : "neutral"}`;
+  el.className = `icard ${c.sentiment}`;
   el.innerHTML = `<div class="tag">${esc(c.label)}</div><div class="ititle">${esc(c.title)}</div><div class="itext">${md(c.text)}</div>`;
   if (c.chart) {
     const box = document.createElement("div");
