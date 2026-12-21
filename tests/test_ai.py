@@ -54,10 +54,16 @@ def fake_claude(monkeypatch):
         model = kw.get("model") or f"model-for-{kw.get('task', 'chat')}"
         if sysmsg.startswith("You route"):
             return _msg(json.dumps(script.get("route", {"action": "chat"})), model=model)
-        if sysmsg.startswith("You are a senior business analyst"):
-            return _msg(script.get("insight_text") or json.dumps(
-                {"summary": "Revenue is **up**. Focus on the West.", "recommendations": ["Grow the West."],
-                 "risks": ["West concentration."], "next_questions": ["revenue by product in West"]}), model=model)
+        if sysmsg.startswith("You write business insights"):
+            if script.get("insight_text"):
+                return _msg(script["insight_text"], model=model)
+            assert kw.get("tool_choice") == {"type": "tool", "name": "submit_insight"}
+            return _msg(uses=[("submit_insight", {
+                "headline": "Revenue is **up**. Focus on the West.",
+                "insights": [{"type": "driver", "title": "West leads", "detail": "West has 33% share.", "value": "33%", "sentiment": "good"},
+                             {"type": "risk", "title": "South lags", "detail": "South is lowest.", "sentiment": "bad"}],
+                "actions": ["Grow the West."], "watch": ["West concentration."], "next_questions": ["revenue by product in West"]})],
+                model=model)
         if "AI analyst" in sysmsg:
             tool_results = [b for m in messages if isinstance(m["content"], list) for b in m["content"] if b.get("type") == "tool_result"]
             if kw.get("tools") and not tool_results:
@@ -139,6 +145,7 @@ def test_summary_uses_only_engine_facts(client, fake_claude):
     res = client.post("/api/ask", json={"question": "revenue by region", "session_id": "ai1", "mode": "engine"}).json()
     r = client.post("/api/ai/summary", json={"question": "revenue by region", "result": res}).json()
     assert "Focus on the West" in r["summary"] and r["recommendations"] == ["Grow the West."]
+    assert [p["sentiment"] for p in r["insights"]] == ["good", "bad"] and r["risks"] == ["West concentration."]
     sent = calls[-1]["messages"][0]["content"]
     assert "Facts (JSON)" in sent and res["headline"].replace("**", "")[:20] in sent
 
@@ -320,3 +327,13 @@ def test_claude_key_in_old_variable_name_is_used(monkeypatch):
     assert llm.enabled() and llm._headers()["x-api-key"] == "sk-ant-api03-test"
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-api03-preferred")
     assert llm._headers()["x-api-key"] == "sk-ant-api03-preferred"
+
+
+def test_cut_off_json_reply_never_reaches_the_user(client, fake_claude):
+    _, script = fake_claude
+    script["insight_text"] = ('{"summary": "Sales have more than doubled \\u2013 to 690.2K.", '
+                              '"recommendations": ["Plan stock ahead of November."], "risks": ["Nov')
+    res = client.post("/api/ask", json={"question": "sales trend", "session_id": "cut", "mode": "engine"}).json()
+    r = client.post("/api/ai/summary", json={"question": "sales trend", "result": res}).json()
+    assert r["summary"] == "Sales have more than doubled – to 690.2K." and r["recommendations"] == ["Plan stock ahead of November."]
+    assert "{" not in r["summary"]

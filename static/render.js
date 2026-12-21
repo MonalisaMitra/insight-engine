@@ -43,14 +43,41 @@ function mdBlock(text) {
 }
 const aiBadge = (model) => `<span class="ai-badge" title="Written by ${esc(model || "Claude")}">Claude${model ? " · " + esc(model) : ""}</span>`;
 
+/* old saved answers may hold a raw (sometimes cut-off) JSON reply: recover the readable parts */
+function salvageInsight(text, extra) {
+  const t = String(text || "").trim();
+  if (!t.startsWith("{")) return { summary: t, ...(extra || {}) };
+  try { const d = JSON.parse(t); return { summary: d.headline || d.summary || "", insights: d.insights, recommendations: d.actions || d.recommendations,
+    risks: d.watch || d.risks, next_questions: d.next_questions }; } catch {}
+  const str = (k) => { const m = t.match(new RegExp(`"${k}"\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)"`)); try { return m ? JSON.parse(`"${m[1]}"`) : ""; } catch { return ""; } };
+  const arr = (k) => { const m = t.match(new RegExp(`"${k}"\\s*:\\s*\\[([\\s\\S]*?)\\]`)); if (!m) return [];
+    return [...m[1].matchAll(/"((?:[^"\\]|\\.)*)"/g)].map((x) => { try { return JSON.parse(`"${x[1]}"`); } catch { return x[1]; } }); };
+  return { summary: str("headline") || str("summary"), recommendations: arr("actions").length ? arr("actions") : arr("recommendations"),
+    risks: arr("watch").length ? arr("watch") : arr("risks"), next_questions: arr("next_questions") };
+}
+const INSIGHT_TYPE = { trend: "Trend", driver: "Driver", detractor: "Detractor", outlier: "Unusual", forecast: "Forecast", concentration: "Concentration", risk: "Risk" };
 function setAiSummary(card, text, model, extra = null) {
   let box = $(".ai-summary", card);
   if (!box) { box = document.createElement("div"); box.className = "ai-summary"; $(".headline", card).after(box); }
-  if (text === null) { box.innerHTML = `${aiBadge(model)}<span class="muted">Writing a business insight…</span>`; return; }
-  const list = (title, items) => (items && items.length ? `<div class="ai-block"><div class="ai-sub">${title}</div><ul>${items.map((i) => `<li>${md(i)}</li>`).join("")}</ul></div>` : "");
-  const x = extra || {};
-  const grid = list("Recommended actions", x.recommendations) + list("Risks to watch", x.risks);
-  box.innerHTML = `${aiBadge(model)}${mdBlock(text)}${grid ? `<div class="ai-grid">${grid}</div>` : ""}${list("Questions to ask next", x.next_questions)}`;
+  box.classList.remove("ai-error");
+  if (text === null) {
+    box.innerHTML = `<div class="pa-top">${aiBadge(model)}<span class="muted small">Writing the insight…</span></div>
+      <div class="skel" style="height:18px;width:70%;margin:6px 0 14px"></div><div class="pa-cards"><div class="skel" style="height:86px"></div><div class="skel" style="height:86px"></div><div class="skel" style="height:86px"></div></div>`;
+    return;
+  }
+  const d = salvageInsight(text, extra);
+  const x = { ...(extra || {}), ...Object.fromEntries(Object.entries(d).filter(([, v]) => v && (!Array.isArray(v) || v.length))) };
+  const pts = (x.insights || []).filter((p) => p && p.title);
+  const list = (title, items, cls) => (items && items.length ? `<div class="pa-list ${cls}"><div class="pa-sub">${title}</div><ul>${items.map((i) => `<li>${md(i)}</li>`).join("")}</ul></div>` : "");
+  box.innerHTML = `<div class="pa-top">${aiBadge(model)}</div>
+    <p class="pa-headline">${md(x.summary || d.summary || "")}</p>
+    ${pts.length ? `<div class="pa-cards">${pts.map((p) => `<div class="pa-card ${esc(p.sentiment || "neutral")}">
+        <div class="pa-tag">${esc(INSIGHT_TYPE[p.type] || "Insight")}</div>
+        <div class="pa-title">${md(p.title)}</div>${p.value ? `<div class="pa-value">${esc(p.value)}</div>` : ""}
+        <div class="pa-detail">${md(p.detail || "")}</div></div>`).join("")}</div>` : ""}
+    ${list("Recommended actions", x.recommendations, "pa-do") || list("Risks to watch", x.risks, "watch") ? `<div class="pa-foot">${list("Recommended actions", x.recommendations, "pa-do")}${list("Risks to watch", x.risks, "watch")}</div>` : ""}
+    ${(x.next_questions || []).length ? `<div class="pa-next"><span class="pa-sub">Ask next</span>${x.next_questions.map((q) => `<button type="button" class="chip sm" data-q="${esc(q)}">${esc(q)}</button>`).join("")}</div>` : ""}`;
+  $$("[data-q]", box).forEach((b) => (b.onclick = () => { if (typeof ask === "function") { if (typeof switchView === "function") switchView("ask"); ask(b.dataset.q); } }));
 }
 function setAiError(card, message) {
   let box = $(".ai-summary", card);
@@ -288,7 +315,24 @@ function drawChart(canvas, spec, mini = false) {
         plugins: { ...base.plugins, legend: { ...legend, display: legend.display && !mini }, tooltip: { callbacks: { label: (c) => `${c.dataset.label}: ${fmt(horizontal ? c.parsed.x : c.parsed.y)}` } } },
         scales: horizontal ? { x: valueAxis, y: catAxis } : { x: catAxis, y: valueAxis } } };
   }
+  lightenHover(cfg);
   new Chart(canvas, cfg);
+}
+/* Chart.js darkens bars and points on hover by default; use a lighter tint instead */
+function lighter(c) {
+  if (typeof c !== "string" || !/^#[0-9a-f]{6}/i.test(c)) return c;
+  const n = parseInt(c.slice(1, 7), 16), mix = (v) => Math.round(v + (255 - v) * 0.3);
+  const hex = "#" + [n >> 16, (n >> 8) & 255, n & 255].map((v) => mix(v).toString(16).padStart(2, "0")).join("");
+  return hex + (c.length === 9 ? c.slice(7) : "");
+}
+function lightenHover(cfg) {
+  (cfg.data.datasets || []).forEach((ds) => {
+    if (!ds) return;
+    const bg = ds.backgroundColor, bc = ds.borderColor;
+    if (bg) ds.hoverBackgroundColor = Array.isArray(bg) ? bg.map(lighter) : lighter(bg);
+    if (bc && typeof bc === "string") ds.hoverBorderColor = lighter(bc);
+    if (ds.pointBackgroundColor) ds.pointHoverBackgroundColor = lighter(ds.pointBackgroundColor);
+  });
 }
 
 /* ------------------------------------------------------------------ theme */
@@ -391,8 +435,8 @@ function paintNumbers(el) {
     n.replaceWith(frag);
   });
 }
-const TONE_SEL = ".insights li, .summary-box p, .finding, .pred-text, .ai-summary li, .ai-answer li, .trail .tsum, .minsight, .brief ul.plain li";
-const PAINT_SEL = ".insights li, .summary-box p, .itext, .finding p, .pred-text, .ai-summary, .ai-answer, .brief-summary, .decision p, .tsum, .minsight, .kpi .sub, .brief ul.plain li, .fc-card .muted";
+const TONE_SEL = ".insights li, .summary-box p, .finding, .pred-text, .ai-answer li, .trail .tsum, .minsight, .brief ul.plain li";
+const PAINT_SEL = ".insights li, .summary-box p, .itext, .finding p, .pred-text, .ai-answer, .brief-summary, .decision p, .tsum, .minsight, .kpi .sub, .brief ul.plain li, .fc-card .muted, .pa-headline, .pa-detail";
 function paintTones(root) {
   if (!root || root.nodeType !== 1) return;
   const pick = (sel) => (root.matches(sel) ? [root] : []).concat([...root.querySelectorAll(sel)]);

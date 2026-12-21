@@ -161,13 +161,15 @@ def _headers() -> dict:
 
 
 def _call(model: str, system: str, messages: list[dict], tools, max_tokens: int, temperature: float | None,
-          timeout: float) -> dict:
+          timeout: float, tool_choice: dict | None = None) -> dict:
     """One model, with retries for transient errors."""
     body: dict = {"model": model, "max_tokens": max_tokens, "messages": messages}
     if system:
         body["system"] = system
     if tools:
         body["tools"] = tools
+        if tool_choice:
+            body["tool_choice"] = tool_choice
     if temperature is not None:
         body["temperature"] = temperature
     last = None
@@ -202,7 +204,7 @@ def _parse(data: dict, model: str) -> dict:
 
 def chat(messages: list[dict], *, system: str = "", task: str = "chat", model: str | None = None,
          tools: list | None = None, temperature: float | None = 0.2, max_tokens: int = 1200,
-         timeout: float = 90) -> dict:
+         timeout: float = 90, tool_choice: dict | None = None) -> dict:
     """Ask the best model for `task`; if it is missing or failing, try the next one.
     Returns {"text", "tool_uses", "content", "stop_reason", "_model"}."""
     if not enabled():
@@ -212,7 +214,8 @@ def chat(messages: list[dict], *, system: str = "", task: str = "chat", model: s
     tried, last = [], None
     for m in candidates(task, model):
         try:
-            msg = _call(m, system, messages, tools, max_tokens, temperature, timeout)
+            msg = _call(m, system, messages, tools, max_tokens, temperature, timeout, tool_choice) if tool_choice \
+                else _call(m, system, messages, tools, max_tokens, temperature, timeout)
         except AIError as e:
             tried.append(m)
             last = e
@@ -334,17 +337,34 @@ def answer_facts(res: dict, max_rows: int = 15) -> dict:
     return facts
 
 
-# ------------------------------------------------------------------ 1. business insight
+# ------------------------------------------------------------------ 1. business insight (Tableau Pulse style)
 SUMMARY_SYSTEM = (
-    "You are a senior business analyst. Explain an analysis result to a business user and say what it means for the "
-    "business. Rules: use ONLY the numbers given in the facts, copied exactly as written; never invent, estimate or "
-    "recompute figures; if the facts don't explain why something happened, don't guess. Plain English, no jargon, "
-    "no headings. Name the segments, periods and values that matter.\n"
-    "Reply with a single JSON object and nothing else:\n"
-    '{"summary": "2-4 sentence executive summary; lead with the most important finding; **bold** at most two key '
-    'figures", "recommendations": ["2-4 concrete actions the business could take"], '
-    '"risks": ["1-3 risks or watch-outs visible in the facts"], '
-    '"next_questions": ["2-3 short follow-up questions to ask of the data"]}')
+    "You write business insights in the style of Tableau Pulse for a business head who has 20 seconds. "
+    "Use ONLY numbers that appear in the facts, copied exactly; never invent, estimate or recompute. "
+    "No filler, no hedging, no adjectives like 'impressive' or 'robust', no restating the question. "
+    "Lead with the metric, the direction and the size of the change. Name the segment, period and value. "
+    "Each insight is one finding, not a paragraph. Call submit_insight once.")
+
+INSIGHT_TOOL = {
+    "name": "submit_insight",
+    "description": "Submit the insight for this result.",
+    "input_schema": {"type": "object", "required": ["headline", "insights", "actions"], "properties": {
+        "headline": {"type": "string", "description": "One sentence, at most 22 words: metric, direction, size, period. "
+                                                      "e.g. 'Sales rose 40.7% to 690.2K in Nov 2025, the highest month on record.'"},
+        "insights": {"type": "array", "minItems": 2, "maxItems": 5, "items": {"type": "object",
+            "required": ["type", "title", "detail", "sentiment"], "properties": {
+                "type": {"type": "string", "enum": ["trend", "driver", "detractor", "outlier", "forecast", "concentration", "risk"]},
+                "title": {"type": "string", "description": "At most 8 words, e.g. 'Online drove most of the increase'."},
+                "detail": {"type": "string", "description": "At most 28 words with the exact figures."},
+                "value": {"type": "string", "description": "The single key figure, e.g. '+129.7K' or '42.9%'."},
+                "sentiment": {"type": "string", "enum": ["good", "bad", "neutral"],
+                              "description": "Good or bad for the business (a cost or discount rising is bad)."}}}},
+        "actions": {"type": "array", "maxItems": 3, "items": {"type": "string"},
+                    "description": "Concrete actions, each at most 16 words, starting with a verb."},
+        "watch": {"type": "array", "maxItems": 2, "items": {"type": "string"}, "description": "Risks to watch, each at most 16 words."},
+        "next_questions": {"type": "array", "maxItems": 3, "items": {"type": "string"},
+                           "description": "Short follow-up questions to ask of the data."}}},
+}
 
 
 def _items(v, limit: int = 4) -> list[str]:
@@ -352,17 +372,48 @@ def _items(v, limit: int = 4) -> list[str]:
     return [str(x).strip() for x in v if str(x).strip()][:limit]
 
 
+def _normalise_insight(d: dict) -> dict:
+    """Accepts the tool format or the older JSON format and returns one shape."""
+    pts = []
+    for p in d.get("insights") or []:
+        if isinstance(p, dict) and p.get("title"):
+            pts.append({"type": str(p.get("type") or "trend"), "title": str(p["title"]).strip(),
+                        "detail": str(p.get("detail") or "").strip(), "value": str(p.get("value") or "").strip(),
+                        "sentiment": p.get("sentiment") if p.get("sentiment") in ("good", "bad", "neutral") else "neutral"})
+    return {"summary": str(d.get("headline") or d.get("summary") or "").strip(), "insights": pts[:5],
+            "recommendations": _items(d.get("actions") or d.get("recommendations"), 3),
+            "risks": _items(d.get("watch") or d.get("risks"), 2), "next_questions": _items(d.get("next_questions"), 3)}
+
+
+def _salvage(text: str) -> dict:
+    """A cut-off or malformed JSON reply: recover the fields that are complete, never show raw JSON."""
+    d = parse_json(text)
+    if d:
+        return d
+    out = {}
+    m = re.search(r'"(?:headline|summary)"\s*:\s*"((?:[^"\\]|\\.)*)"', text or "")
+    if m:
+        out["headline"] = json.loads(f'"{m.group(1)}"')
+    for key in ("actions", "recommendations", "watch", "risks", "next_questions"):
+        m = re.search(rf'"{key}"\s*:\s*\[(.*?)\]', text or "", re.S)
+        if m:
+            out[key] = [json.loads(f'"{x}"') for x in re.findall(r'"((?:[^"\\]|\\.)*)"', m.group(1))]
+    if not out and text and not text.lstrip().startswith("{"):
+        out["headline"] = text.strip().split("\n")[0][:300]
+    return out
+
+
 def business_insight(question: str, res: dict, model: str | None = None) -> dict:
     facts = answer_facts(res)
     msg = chat([{"role": "user", "content": f"Question: {question}\n\nFacts (JSON):\n{json.dumps(facts, default=str)[:9000]}"}],
-               system=SUMMARY_SYSTEM, task="insight", model=model, temperature=0.3, max_tokens=800)
-    text = msg["text"]
-    data = parse_json(text)
-    if not data.get("summary"):
-        return {"summary": text, "recommendations": [], "risks": [], "next_questions": [], "model": msg["_model"]}
-    return {"summary": str(data["summary"]).strip(), "recommendations": _items(data.get("recommendations")),
-            "risks": _items(data.get("risks"), 3), "next_questions": _items(data.get("next_questions"), 3),
-            "model": msg["_model"]}
+               system=SUMMARY_SYSTEM, task="insight", model=model, temperature=0.2, max_tokens=1600,
+               tools=[INSIGHT_TOOL], tool_choice={"type": "tool", "name": "submit_insight"})
+    use = next((u for u in msg["tool_uses"] if u["name"] == "submit_insight"), None)
+    data = _normalise_insight(use["input"] if use else _salvage(msg["text"]))
+    if not data["summary"]:
+        data["summary"] = "Claude couldn't summarise this result. The figures above are complete."
+    data["model"] = msg["_model"]
+    return data
 
 
 def summarize(question: str, res: dict) -> str:

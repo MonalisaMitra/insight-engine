@@ -384,7 +384,7 @@ async function addAiSummary(res, question, card, chat, idx) {
   setAiSummary(card, null, aiInfo.model);
   try {
     const r = await post("/api/ai/summary", { question, result: slim(res), ai_model: pickedModel() });
-    const extra = { recommendations: r.recommendations || [], risks: r.risks || [], next_questions: r.next_questions || [] };
+    const extra = { insights: r.insights || [], recommendations: r.recommendations || [], risks: r.risks || [], next_questions: r.next_questions || [] };
     res.ai_summary = r.summary; res.ai_summary_model = r.model; res.ai_insight = extra;
     setAiSummary(card, r.summary, r.model, extra);
     if (chat && chat.messages[idx]) {
