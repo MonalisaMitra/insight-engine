@@ -1,0 +1,400 @@
+"""Halsa Insights Agent: plans an investigation of the data, runs the ML toolkit and writes a decision brief.
+
+With Claude (ANTHROPIC_API_KEY set): Claude decides which analyses to run (data health, forecasts, key drivers,
+segmentation, anomaly detection, any engine question), reads the exact results and submits a structured brief:
+executive summary, KPIs, findings ranked by business impact, recommended decisions with priority and expected impact,
+risks and next questions. Every number comes from a tool result.
+
+Without Claude: the same toolkit runs with sensible defaults and the brief is assembled from its findings, so the
+agent still works (with less narrative).
+
+Runs as a background job so the UI can show each step live: POST /api/agent/run, then GET /api/agent/jobs/{id}.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import re
+import threading
+import time
+import traceback
+import uuid
+
+from . import llm
+from .analytics import ml
+
+log = logging.getLogger("insight-engine.agent")
+MAX_STEPS = 10
+JOBS: dict[str, dict] = {}
+_LOCK = threading.Lock()
+
+
+# ------------------------------------------------------------------ tools
+def _table_arg(desc="Table name. Leave empty for the main table."):
+    return {"type": "string", "description": desc}
+
+
+TOOLS = [
+    {"name": "list_data", "description": "List the tables in scope with their columns, roles (measure, category, date), "
+                                         "ranges and common values. Call this first.",
+     "input_schema": {"type": "object", "properties": {}}},
+    {"name": "data_health", "description": "Check a table's completeness, duplicates and date coverage before trusting it.",
+     "input_schema": {"type": "object", "properties": {"table": _table_arg()}}},
+    {"name": "forecast", "description": "Forecast a measure with a backtested model tournament (exponential smoothing, Theta, "
+                                        "Holt-Winters, seasonal ridge, blends). Returns values, 80% ranges and accuracy.",
+     "input_schema": {"type": "object", "properties": {
+         "table": _table_arg(), "measure": {"type": "string", "description": "Measure to forecast (default: main measure)."},
+         "periods": {"type": "integer", "description": "How many periods ahead (1-24, default 6)."},
+         "grain": {"type": "string", "enum": ["D", "W", "M", "Q"], "description": "Time grain (default: automatic)."}}}},
+    {"name": "key_drivers", "description": "Find what drives a measure (e.g. profit, revenue) or an outcome category "
+                                           "(e.g. Won/Lost, churned). Trains ridge, random forest and gradient boosting, "
+                                           "keeps the most accurate on held-out data and ranks drivers by permutation importance.",
+     "input_schema": {"type": "object", "properties": {
+         "table": _table_arg(), "target": {"type": "string", "description": "Measure or outcome column to explain."}},
+         "required": ["target"]}},
+    {"name": "segment", "description": "Cluster customers / accounts / products into behaviour segments (RFM when there is a "
+                                       "date and amount; K-Means with the number of segments chosen by silhouette). "
+                                       "Also returns how concentrated value is.",
+     "input_schema": {"type": "object", "properties": {
+         "table": _table_arg(), "entity": {"type": "string", "description": "Column identifying the entity (default: automatic)."},
+         "measure": {"type": "string", "description": "Value measure (default: main measure)."}}}},
+    {"name": "detect_anomalies", "description": "Find unusual periods (robust z-score against a rolling baseline) and "
+                                                "unusual records (Isolation Forest).",
+     "input_schema": {"type": "object", "properties": {
+         "table": _table_arg(), "measure": {"type": "string", "description": "Measure to check (default: main measure)."}}}},
+    {"name": "run_analysis", "description": "Ask the analytics engine one concrete question and get exact results, e.g. "
+                                            "'profit by region', 'top 5 customers by sales in 2025', 'compare sales 2024 vs 2025', "
+                                            "'why did sales drop last month'.",
+     "input_schema": {"type": "object", "properties": {"question": {"type": "string"}}, "required": ["question"]}},
+]
+
+BRIEF_TOOL = {
+    "name": "submit_brief",
+    "description": "Submit the final decision brief. Call exactly once, when the investigation is done.",
+    "input_schema": {"type": "object", "required": ["headline", "executive_summary", "findings", "decisions"], "properties": {
+        "headline": {"type": "string", "description": "One sentence: the single most important takeaway."},
+        "executive_summary": {"type": "string", "description": "3-5 sentences for a busy executive. **bold** at most 3 key figures."},
+        "kpis": {"type": "array", "maxItems": 4, "items": {"type": "object", "required": ["label", "value"], "properties": {
+            "label": {"type": "string"}, "value": {"type": "string"},
+            "context": {"type": "string", "description": "e.g. '+12% vs previous 6 months'"},
+            "tone": {"type": "string", "enum": ["good", "bad", "neutral"]}}}},
+        "findings": {"type": "array", "minItems": 3, "maxItems": 7, "items": {"type": "object",
+            "required": ["title", "detail", "impact", "category"], "properties": {
+                "title": {"type": "string"}, "detail": {"type": "string", "description": "Evidence with exact figures."},
+                "impact": {"type": "string", "enum": ["high", "medium", "low"]},
+                "category": {"type": "string", "enum": ["growth", "profitability", "customers", "risk", "operations", "data quality"]}}}},
+        "decisions": {"type": "array", "minItems": 2, "maxItems": 5, "items": {"type": "object",
+            "required": ["action", "why", "priority"], "properties": {
+                "action": {"type": "string", "description": "A concrete decision or action."},
+                "why": {"type": "string", "description": "The evidence behind it."},
+                "expected_impact": {"type": "string"},
+                "priority": {"type": "string", "enum": ["now", "next", "later"]},
+                "owner": {"type": "string", "description": "Team best placed to act, e.g. Sales, Finance, Marketing."}}}},
+        "risks": {"type": "array", "maxItems": 4, "items": {"type": "string"}},
+        "next_questions": {"type": "array", "maxItems": 4, "items": {"type": "string"}}}},
+}
+
+SYSTEM = """You are the Halsa Insights Agent, a senior data scientist and business strategist inside "Data Insights powered by Halsa".
+Your job: investigate the user's data with the tools, then give leaders the insights they need to make important business decisions.
+
+How to work
+1. Call list_data first. Pick the table that matters most for the goal.
+2. Check data_health on that table so you know whether to trust it.
+3. Use the ML tools where they fit the data: forecast for any measure over time; key_drivers for profit, revenue, margin or
+   an outcome category (won/lost, churned, converted); segment when there are customers, accounts or products;
+   detect_anomalies for anything time-based. Use run_analysis for concrete breakdowns that sharpen a finding
+   (e.g. the region or product behind a driver). Stop when you have enough: at most {max_steps} tool calls.
+4. Call submit_brief once with the brief.
+
+Rules
+- Every number in the brief must come from a tool result, copied exactly. Never invent, estimate or recompute figures.
+- Prefer findings that change a decision: where money is made or lost, what is growing or shrinking, which customers matter, what is unusual, what the next periods look like.
+- Mention model quality where it matters (e.g. "the driver model explains 77% of the variation"). If a model is weak, say the finding is directional.
+- Decisions must be specific (who, what, which segment/region/product) and tied to evidence. No generic advice.
+- Plain business English. No jargon like "permutation importance" in the brief; say "biggest driver".
+"""
+
+
+def _pick_table(catalog, name: str | None):
+    if name:
+        t = catalog.get(name)
+        if t:
+            return t
+        key = re.sub(r"\W+", "", name.lower())
+        for n, t in catalog.tables.items():
+            if re.sub(r"\W+", "", n.lower()) == key or key in re.sub(r"\W+", "", n.lower()):
+                return t
+    return max(catalog.tables.values(), key=lambda t: (len(t.profile.get("measures", [])) > 0, len(t.df))) if catalog.tables else None
+
+
+STEP_LABEL = {
+    "list_data": "Reading the data model", "data_health": "Checking data quality",
+    "forecast": "Forecasting with a backtested model tournament", "key_drivers": "Training driver models",
+    "segment": "Segmenting with K-Means clustering", "detect_anomalies": "Scanning for anomalies",
+    "run_analysis": "Running analysis", "submit_brief": "Writing the decision brief",
+}
+
+
+def _label(name: str, args: dict) -> str:
+    base = STEP_LABEL.get(name, name)
+    if name == "run_analysis" and args.get("question"):
+        return f"{base}: “{args['question']}”"
+    if name == "key_drivers" and args.get("target"):
+        return f"{base} for {args['target']}"
+    if name in ("forecast", "detect_anomalies") and args.get("measure"):
+        return f"{base} · {args['measure']}"
+    if name == "segment" and args.get("entity"):
+        return f"{base} · {args['entity']}"
+    return base
+
+
+def _strip_for_model(r: dict) -> dict:
+    """Tool output for Claude: drop chart payloads (big, no new numbers)."""
+    return {k: v for k, v in r.items() if k != "charts"}
+
+
+class Toolbox:
+    def __init__(self, catalog, run_question):
+        self.catalog, self.run_question = catalog, run_question
+        self.charts: list[dict] = []
+        self.models: list[dict] = []
+        self.analyses: list[dict] = []
+
+    def call(self, name: str, args: dict) -> dict:
+        args = args or {}
+        if name == "list_data":
+            return {"tables": [t.summary() for t in self.catalog.tables.values()][:15],
+                    "description": llm.schema_context(self.catalog)}
+        if name == "run_analysis":
+            q = str(args.get("question") or "").strip()
+            if not q:
+                return {"error": "question is required"}
+            res = self.run_question(q)
+            self.analyses.append({"question": q, "headline": res.get("headline", "")})
+            if res.get("charts"):
+                self.charts.append({**res["charts"][0], "source": q})
+            return llm.answer_facts(res)
+        t = _pick_table(self.catalog, args.get("table"))
+        if t is None:
+            return {"error": "No data in scope."}
+        fn = {"data_health": lambda: ml.data_health(t),
+              "forecast": lambda: ml.forecast_metric(t, args.get("measure"), periods=int(args.get("periods") or 6), grain=args.get("grain")),
+              "key_drivers": lambda: ml.key_drivers(t, args.get("target")),
+              "segment": lambda: ml.segments(t, args.get("entity"), args.get("measure")),
+              "detect_anomalies": lambda: ml.anomalies(t, args.get("measure"))}.get(name)
+        if not fn:
+            return {"error": f"Unknown tool {name}"}
+        r = fn()
+        if r.get("charts"):
+            self.charts.extend({**c, "source": name} for c in r["charts"][:1])
+        m = r.get("model")
+        if m and name != "data_health":
+            self.models.append({"purpose": STEP_LABEL[name].split(" with ")[0].replace("Training ", "").capitalize(),
+                                "target": r.get("target") or r.get("measure") or r.get("entity"), "table": t.name, **{
+                                    k: m.get(k) for k in ("name", "metric", "score", "quality")}})
+        return r
+
+
+def _summary_of(result: dict) -> str:
+    if result.get("error"):
+        return result["error"]
+    f = result.get("findings") or []
+    if f:
+        return f[0]
+    if result.get("headline"):
+        return re.sub(r"\*\*", "", str(result["headline"]))
+    if result.get("tables"):
+        return f"{len(result['tables'])} table(s) in scope"
+    return "done"
+
+
+# ------------------------------------------------------------------ job runner
+def start(catalog, run_question, question: str = "", model: str | None = None) -> str:
+    jid = uuid.uuid4().hex[:10]
+    with _LOCK:
+        for k in [k for k, j in JOBS.items() if time.time() - j["started"] > 3600]:
+            JOBS.pop(k, None)
+        JOBS[jid] = {"id": jid, "status": "running", "question": question, "steps": [], "result": None, "error": None,
+                     "started": time.time(), "ai": llm.enabled() and not llm.blocked()}
+    threading.Thread(target=_run, args=(jid, catalog, run_question, question, model), daemon=True).start()
+    return jid
+
+
+def get(jid: str) -> dict | None:
+    return JOBS.get(jid)
+
+
+def _step(job: dict, name: str, args: dict, state: str = "running", summary: str = "") -> dict:
+    s = {"tool": name, "label": _label(name, args), "state": state, "summary": summary, "t": round(time.time() - job["started"], 1)}
+    job["steps"].append(s)
+    return s
+
+
+def _run(jid: str, catalog, run_question, question: str, model: str | None):
+    job = JOBS[jid]
+    box = Toolbox(catalog, run_question)
+    try:
+        if not catalog.tables:
+            raise ValueError("No data is selected. Add a connection and switch on Use for chat.")
+        brief = None
+        if job["ai"]:
+            try:
+                brief = _claude_loop(job, box, question, model)
+            except llm.AIError as e:
+                log.warning("agent: Claude unavailable, using the built-in brief: %s", e)
+                job["notice"] = f"Claude was unavailable ({e}); this brief was assembled by the built-in models."
+        if brief is None:
+            brief = _auto_brief(job, box, question)
+        brief["models"] = box.models
+        brief["charts"] = _dedupe(box.charts)[:4]
+        brief["steps"] = [{"label": s["label"], "summary": s["summary"]} for s in job["steps"] if s["state"] == "done"]
+        brief["question"] = question
+        brief["elapsed_s"] = round(time.time() - job["started"], 1)
+        if job.get("notice"):
+            brief["notice"] = job["notice"]
+        job["result"] = brief
+        job["status"] = "done"
+    except Exception as e:  # noqa: BLE001
+        log.error("agent failed: %s", traceback.format_exc())
+        job["error"] = str(e)
+        job["status"] = "error"
+
+
+def _dedupe(charts):
+    seen, out = set(), []
+    for c in charts:
+        k = c.get("title")
+        if k not in seen:
+            seen.add(k)
+            out.append(c)
+    return out
+
+
+def _claude_loop(job: dict, box: Toolbox, question: str, model: str | None) -> dict:
+    goal = question.strip() or ("Give me the most important business insights in this data and the decisions we "
+                                 "should take now.")
+    msgs = [{"role": "user", "content": f"Goal: {goal}\n\nData in scope (summary):\n{llm.schema_context(box.catalog, max_values=5)}"}]
+    used, calls = None, 0
+    system = SYSTEM.replace("{max_steps}", str(MAX_STEPS))
+    for _ in range(MAX_STEPS + 3):
+        tools = TOOLS + [BRIEF_TOOL] if calls < MAX_STEPS else [BRIEF_TOOL]
+        m = llm.chat(msgs, system=system, task="agent", model=used or model, tools=tools, temperature=None,
+                     max_tokens=4000, timeout=180)
+        used = m["_model"]
+        job["model"] = used
+        if not m["tool_uses"]:
+            msgs += [{"role": "assistant", "content": m["content"] or [{"type": "text", "text": "…"}]},
+                     {"role": "user", "content": "Please call submit_brief now with the brief."}]
+            calls = MAX_STEPS
+            continue
+        msgs.append({"role": "assistant", "content": m["content"]})
+        results = []
+        for tu in m["tool_uses"]:
+            if tu["name"] == "submit_brief":
+                _step(job, "submit_brief", {}, "done", "Brief ready")
+                brief = dict(tu["input"])
+                brief["model"] = used
+                brief["mode"] = "claude"
+                return brief
+            calls += 1
+            st = _step(job, tu["name"], tu["input"])
+            try:
+                r = box.call(tu["name"], tu["input"])
+            except Exception as e:  # noqa: BLE001
+                log.warning("agent tool %s failed: %s", tu["name"], traceback.format_exc())
+                r = {"error": f"{type(e).__name__}: {e}"[:300]}
+            st.update(state="error" if r.get("error") else "done", summary=_summary_of(r))
+            results.append({"type": "tool_result", "tool_use_id": tu["id"],
+                            "content": json.dumps(ml_clean(_strip_for_model(r)), default=str)[:12000]})
+        msgs.append({"role": "user", "content": results})
+    raise llm.AIError("The agent did not finish its brief.")
+
+
+def ml_clean(o):
+    import numpy as np
+    if isinstance(o, dict):
+        return {str(k): ml_clean(v) for k, v in o.items()}
+    if isinstance(o, (list, tuple)):
+        return [ml_clean(v) for v in o]
+    if isinstance(o, np.generic):
+        return o.item()
+    if isinstance(o, float) and o != o:
+        return None
+    return o
+
+
+# ------------------------------------------------------------------ built-in brief (no Claude)
+def _auto_brief(job: dict, box: Toolbox, question: str) -> dict:
+    t = _pick_table(box.catalog, None)
+    prof = t.profile or {}
+    res = {}
+    plan = [("data_health", {"table": t.name}), ("forecast", {"table": t.name, "measure": prof.get("primary_measure")})]
+    target = next((m for m in prof.get("measures", []) if re.search(r"profit|margin", m, re.I)), prof.get("primary_measure"))
+    if target:
+        plan.append(("key_drivers", {"table": t.name, "target": target}))
+    plan += [("segment", {"table": t.name}), ("detect_anomalies", {"table": t.name, "measure": prof.get("primary_measure")})]
+    for name, args in plan:
+        st = _step(job, name, args)
+        try:
+            r = box.call(name, args)
+        except Exception as e:  # noqa: BLE001
+            r = {"error": str(e)[:200]}
+        st.update(state="error" if r.get("error") else "done", summary=_summary_of(r))
+        res[name] = r
+    _step(job, "submit_brief", {}, "done", "Brief ready")
+    fc, dr, sg, an, hl = (res.get(k, {}) for k in ("forecast", "key_drivers", "segment", "detect_anomalies", "data_health"))
+    findings, decisions, kpis, risks = [], [], [], []
+    if not fc.get("error") and fc:
+        chg = fc.get("change_vs_previous_pct")
+        findings.append({"title": "Outlook for the next periods", "detail": " ".join(fc["findings"][:2]), "category": "growth",
+                         "impact": "high" if chg is not None and abs(chg) > 10 else "medium"})
+        kpis.append({"label": f"{fc['measure'].replace('_', ' ').title()} forecast · next {fc['periods']}",
+                     "value": ml.fmt(fc["total"]), "context": f"{chg:+.1f}% vs previous" if chg is not None else "",
+                     "tone": "good" if (chg or 0) > 0 else "bad" if (chg or 0) < 0 else "neutral"})
+        if chg is not None and chg < -5:
+            decisions.append({"action": f"Plan for a softer {fc['measure'].replace('_', ' ')} period: review pipeline and promotions now",
+                              "why": fc["findings"][0], "priority": "now", "owner": "Sales & Finance"})
+    if not dr.get("error") and dr.get("drivers"):
+        tgt = dr["target"].replace("_", " ")
+        findings.append({"title": f"What drives {tgt}", "detail": " ".join(dr["findings"][:3]),
+                         "category": "profitability", "impact": "high" if dr["model"]["quality"] != "weak" else "medium"})
+        kpis.append({"label": f"{tgt.title()} driver model fit ({dr['model']['metric']})", "value": f"{dr['model']['score']:.2f}",
+                     "context": dr["model"]["name"], "tone": "neutral"})
+        # the lever to act on: a driver that pushes the target down (e.g. discount), else the best category to grow
+        drag = next((d for d in dr["drivers"] if d.get("direction") == "down" and d.get("effect")), None)
+        cat = next((d for d in dr["drivers"] if d.get("effect") and "highest for" in d["effect"]), None)
+        if drag:
+            decisions.append({"action": f"Set guardrails on {drag['feature'].replace('_', ' ')}: it is the biggest drag on {tgt}",
+                              "why": drag["effect"][0].upper() + drag["effect"][1:] + ".", "priority": "now", "owner": "Commercial team",
+                              "expected_impact": f"{drag['importance_pct']:.0f}% of what the model can explain about {tgt}"})
+        if cat:
+            decisions.append({"action": f"Shift effort towards the strongest {cat['feature'].replace('_', ' ')}",
+                              "why": cat["effect"][0].upper() + cat["effect"][1:] + ".", "priority": "next", "owner": "Sales & Marketing"})
+    if not sg.get("error") and sg.get("segments"):
+        findings.append({"title": f"{sg.get('entity_label', sg['entity']).capitalize()} segments", "detail": " ".join(sg["findings"][1:4]),
+                         "category": "customers", "impact": "medium"})
+        if sg.get("top20_share") is not None:
+            kpis.append({"label": f"Value from top 20% of {sg.get('entity_noun', 'entities')}", "value": f"{sg['top20_share']:.0f}%", "context": "concentration",
+                         "tone": "bad" if sg["top20_share"] > 60 else "neutral"})
+        risky = next((s for s in sg["segments"] if s["segment"] in ("At risk", "Hibernating", "Needs attention")), None)
+        if risky:
+            decisions.append({"action": f"Run a win-back plan for the {risky['segment']} segment ({risky['entities']} "
+                                        f"{sg.get('entity_noun', sg['entity'])})", "why": f"They hold {risky['share_of_value']}% of value.",
+                              "priority": "next", "owner": "Marketing / Account management"})
+    if an.get("findings") and not an.get("error"):
+        findings.append({"title": "Unusual periods and records", "detail": " ".join(an["findings"][:3]), "category": "risk",
+                         "impact": "medium" if an.get("time_anomalies") else "low"})
+        if an.get("time_anomalies"):
+            risks.append(an["findings"][0])
+    if hl.get("findings"):
+        findings.append({"title": "Data quality", "detail": " ".join(hl["findings"]), "category": "data quality", "impact": "low"})
+    if len(decisions) < 2:
+        decisions.append({"action": "Review these findings with the business owners and set targets for the top metric",
+                          "why": "Turns the analysis into accountable actions.", "priority": "next", "owner": "Leadership"})
+    headline = (fc.get("findings") or dr.get("findings") or ["Here is what your data says."])[0]
+    firsts = [f["detail"].split(". ")[0].rstrip(".") + "." for f in findings[:4]]
+    summary = " ".join(x for x in firsts if x.rstrip(".") not in headline)
+    return {"headline": headline, "executive_summary": summary, "kpis": kpis[:4], "findings": findings[:6],
+            "decisions": decisions[:3], "risks": risks, "mode": "built-in", "model": None,
+            "next_questions": [f"what drives {target}?" if target else "summarize", "top 10 customers by sales",
+                               "forecast sales for next 12 months"][:3]}

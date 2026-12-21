@@ -1,6 +1,6 @@
-# Insight Engine
+# Data Insights powered by Halsa
 
-Ask questions about your data in plain English and get answers with KPIs, charts and Pulse-style insights (what changed, why, and what's unusual). It needs **no LLM**: the language understanding is Insight Engine's own machine-learning model, trained from scratch at startup. An optional AI layer (Ollama Cloud, Qwen…) adds AI summaries and chat (see *Optional AI layer*).
+Ask questions about your data in plain English and get answers with KPIs, charts and Pulse-style insights (what changed, why, and what's unusual). Every number is calculated by the platform's own engine and ML models. **Claude** (Anthropic) adds business insight panels, open-ended chat and the **Insights Agent**, which runs forecasting, driver, segmentation and anomaly models and writes a decision brief.
 
 ```
 "how are sales doing?"            "top 5 customers by profit in 2024"    "compare sales_india vs sales_us revenue"
@@ -62,52 +62,66 @@ On first start, a demo retail database is registered as a normal connection, so 
 
 `python tools/benchmark_forecast.py` re-runs a holdout test on the demo data (forecast error 16.8% → 15.8%; monthly 16.1% → 14.4%; monthly 80% ranges now cover 75% of outcomes instead of 57%). On data with steady growth and a one-off bulk order, error fell from 12.2% to 3.8%.
 
-## Optional AI layer (Ollama Cloud, Qwen or any OpenAI-compatible API)
+## Claude AI layer
 
-Insight Engine works without any LLM. If you set `AI_API_KEY`, `AI_BASE_URL` and `AI_MODEL` (for example Ollama Cloud: `https://ollama.com/v1` and `deepseek-v4.1-flash`), three extras switch on:
+Set `ANTHROPIC_API_KEY` (from console.anthropic.com → API keys) in your host's environment. **Never commit the key**: on Render add it under *Environment*; locally put it in `.env` (ignored by git). Without a key the app still works: answers come from the engine and the Insights Agent uses its built-in ML models.
 
 | Feature | What it does |
 |---|---|
-| **AI business insight** | After each answer, a ✨ AI panel gives an executive summary, recommended actions, risks to watch and questions to ask next. The AI only sees the numbers the engine already calculated and is told never to invent figures. |
-| **AI fallback** | When the built-in model isn't confident, the AI rewrites the question into one the engine understands (shown as *AI rephrased your question as …*), or hands open-ended questions to AI chat. |
-| **✨ AI chat** | Click **✨ AI** next to *Ask* for open-ended questions ("what should I focus on this quarter?"). The AI calls the engine (`run_analysis`) to get real numbers, then explains them. *How I worked this out* lists the analyses it ran. |
+| **AI business insight** | Under each answer: executive summary, recommended actions, risks and next questions. Claude sees only the numbers the engine already calculated and is told never to invent figures. |
+| **AI fallback** | When the built-in intent model isn't confident, Claude rewrites the question into one the engine understands, or hands it to Claude chat. |
+| **Claude chat** | Click **Claude** in the composer for open-ended questions. Claude calls the engine (`run_analysis` tool) for real numbers. *Deep analysis* in the model picker runs up to 6 analyses. |
+| **Insights Agent** | The **Agent** tab. Claude plans an investigation, calls the ML toolkit below and submits a structured brief: headline, executive summary, KPIs, findings ranked by impact, decisions (priority, owner, expected impact), risks, next questions, the models used and their held-out accuracy. Each step shows live. |
 
-What the AI receives: table and column names, summary statistics, the most common category values, and analysis results. It doesn't receive raw tables. Keep this in mind for client data and data-residency rules.
+| Job | Setting | Default |
+|---|---|---|
+| Routing unclear questions | `CLAUDE_MODEL_FAST` | `claude-haiku-5-5` |
+| Business-insight panel | `CLAUDE_MODEL_INSIGHT` | `claude-sonnet-5-5` |
+| Claude chat (tool use) | `CLAUDE_MODEL` | `claude-sonnet-5-5` |
+| Deep analysis | `CLAUDE_MODEL_DEEP` | `claude-opus-5-5` |
+| Insights Agent | `CLAUDE_MODEL_AGENT` | `claude-opus-5-5` |
+| Backups if a model is unavailable | `CLAUDE_MODEL_FALLBACKS` | `claude-sonnet-5-5,claude-haiku-5-5` |
 
-Ollama Cloud setup: put `OLLAMA_API_KEY=<your key>` in `.env` (local) or in your host's environment settings. `AI_BASE_URL` and `AI_MODEL` default to `https://ollama.com/v1` and `deepseek-v4.1-flash`. The Ollama account needs usage credits or a plan. Without them every call returns 402, and the app shows *AI insight unavailable* with the reason. Answers still work.
+If the account can't be used (bad key, no credit, rate limit) the app pauses Claude for 10 minutes (1 minute for rate limits), shows one *Claude is paused* notice with **Retry**, and keeps answering without it. `GET /api/ai/status?check=true` tests the key.
 
-`GET /api/ai/status?check=true` tests the key. `GET /api/health` shows the AI status too.
+What Claude receives: table and column names, summary statistics, common category values, and analysis/model results. It never receives raw tables.
+
+### ML toolkit (`app/analytics/ml.py`) — the right model for each kind of data
+
+| Data | Model | Validation |
+|---|---|---|
+| Numeric target (profit, revenue) | Ridge vs Random Forest vs Gradient Boosting; best kept; drivers ranked by permutation importance, with direction of effect | 3-fold cross-validated R², importance on a 25% hold-out |
+| Outcome category (Won/Lost, churned) | Logistic vs Random Forest vs Gradient Boosting (class-balanced) | balanced accuracy |
+| Customers / accounts / products | RFM (recency, frequency, value) or behaviour features → K-Means, number of segments chosen by silhouette; value concentration | silhouette score |
+| Time series | backtested tournament: exponential smoothing, Theta, Holt-Winters, seasonal ridge, blends; one-off spikes removed | WAPE on the last 10 periods, empirical 80% ranges |
+| Anomalies | robust z-score against a rolling median (periods) + Isolation Forest (records) | — |
+| Data health | completeness, duplicates, date coverage | — |
+
+Sampling keeps training to a few seconds on a small host (Render's free plan).
+
+### Insights Agent API
+
+`POST /api/agent/run {"question": "optional decision you're facing"}` → `{"job_id"}`, then poll `GET /api/agent/jobs/{job_id}` for `steps` and, when `status` is `done`, the `result` brief.
+
+## Connectors
+
+The wizard shows 10 connectors, each with its logo: **Salesforce, Salesforce Data Cloud, Tableau, Power BI, Excel, CSV, Oracle, SAP HANA, Microsoft SQL Server, Snowflake**. The others in the code stay available for saved connections; change the list with `IE_CONNECTORS=salesforce,tableau,...` (at most 10).
+
+* **Power BI** (`app/powerbi.py`): Microsoft Entra app (service principal) or an access token. Allow service principals in the Power BI admin portal and add the app to the workspace. Tables of each semantic model are read with DAX (`EVALUATE TOPN(...)`, up to 100,000 rows per table).
+* **SAP HANA**: HANA Cloud, SAP Datasphere database users and on-premise HANA via `hdbcli` + `sqlalchemy-hana`.
 
 ## Deploy
 
-**Recommended: free, local Ollama.** Install Ollama, run `ollama pull qwen3:4b`, and set `AI_BASE_URL=http://localhost:11434/v1` (already in `.env.example`; no key needed; `AI_MODEL` defaults to `qwen3:4b` and is used for every job). The model picker lists the models on your computer, and Ollama's paid `:cloud` models are never used. It runs only while your computer and Ollama are on. A hosted copy (Render) can't reach `localhost`: leave AI off there, or expose your Ollama with a tunnel and set `AI_BASE_URL` to the tunnel URL + `/v1`, e.g. `ngrok http 11434 --url=<your-static-domain> --host-header="localhost:11434"`. ngrok and trycloudflare.com addresses are treated as your own Ollama; for any other address set `AI_LOCAL=1`.
-
-**Free alternative: Google Gemini.** Set only `GEMINI_API_KEY` (from Google AI Studio). The app uses Gemini's OpenAI-compatible endpoint (`https://generativelanguage.googleapis.com/v1beta/openai`) and `gemini-3.8-flash` for every job. If `AI_API_KEY`/`OLLAMA_API_KEY` are also set, remove them or set `AI_BASE_URL` and `AI_MODEL` yourself.
-
-**When the AI account can't be used** (bad key, no credits, rate limit), the app pauses AI calls for 10 minutes (1 minute for rate limits), shows one *AI is paused* notice with a **Retry** button, and keeps answering without AI.
-
-### Several models, each for the job it does best
-
-| Job | Setting | Default on Ollama Cloud |
-|---|---|---|
-| Routing unclear questions, start-up check | `AI_MODEL_FAST` | `gpt-oss:20b` (small, quick) |
-| Business-insight panel | `AI_MODEL_INSIGHT` | same as `AI_MODEL` |
-| ✨ AI chat (tool calling) | `AI_MODEL` | `deepseek-v4.1-flash` |
-| 🧠 Deep analysis (up to 6 analyses, recommendations and risks) | `AI_MODEL_DEEP` | `kimi-k2.6` |
-| Backups, tried in order if a model is missing or down | `AI_MODEL_FALLBACKS` | `deepseek-v4-flash,gpt-oss:20b,glm-5` |
-
-The picker next to **✨ AI** offers *Auto* (the table above), *🧠 Deep analysis*, or any one model from the provider's live catalog (`GET /api/ai/models`, refreshed every 6 hours; models without tool calling are hidden). Each AI answer shows which model wrote it. Account problems (bad key, no credits, rate limit) stop at once instead of trying every model. Model names change: check yours with `curl -H "Authorization: Bearer $OLLAMA_API_KEY" https://ollama.com/api/tags`.
-
-**Render:** `render.yaml` is a ready blueprint. Set `OLLAMA_API_KEY` in the Render dashboard.
+**Render:** `render.yaml` is a ready blueprint. Add `ANTHROPIC_API_KEY` under *Environment* in the Render dashboard (and `DATABASE_URL` for persistence).
 
 **Docker (any host):**
 
 ```bash
-docker build -t insight-engine .
-docker run -p 8000:8000 --env-file .env -v ie-data:/app/data insight-engine   # → http://localhost:8000
+docker build -t data-insights .
+docker run -p 8000:8000 --env-file .env -v ie-data:/app/data data-insights   # → http://localhost:8000
 ```
 
-The image contains no secrets. Pass keys at run time with `--env-file` or `-e OLLAMA_API_KEY=…`. Mount `/app/data`, or set `DATABASE_URL`, to keep connections, library and schedules across restarts.
+The image contains no secrets. Pass keys at run time.
 
 ## Configuration (environment variables)
 
@@ -119,11 +133,10 @@ The image contains no secrets. Pass keys at run time with `--env-file` or `-e OL
 | `IE_PUBLIC_URL` | Link to the app included in scheduled e-mails. |
 | `IE_ROW_LIMIT` | Max rows loaded per table (default 200,000). |
 | `IE_LOAD_DEMO` | `1` registers the demo database on first start. |
-| `OLLAMA_API_KEY` / `AI_API_KEY` | Turns on the optional AI layer (also read from `QWEN_API_KEY`, `DASHSCOPE_API_KEY`). |
-| `AI_BASE_URL` | OpenAI-compatible endpoint: `https://ollama.com/v1` (Ollama Cloud) or `https://dashscope-intl.aliyuncs.com/compatible-mode/v1` (Qwen). |
-| `AI_MODEL` | e.g. `deepseek-v4.1-flash` on Ollama Cloud, `qwen-plus` on Qwen. |
-| `AI_MODEL_FAST`, `AI_MODEL_INSIGHT`, `AI_MODEL_DEEP`, `AI_MODEL_FALLBACKS` | Optional model per job and backup list (see *Several models*). |
-| `AI_ENABLED` | `0` switches the AI layer off without removing the key. |
+| `ANTHROPIC_API_KEY` | Turns on Claude (insights, chat, Insights Agent). Set it in the host's environment only. |
+| `CLAUDE_MODEL`, `CLAUDE_MODEL_FAST`, `CLAUDE_MODEL_INSIGHT`, `CLAUDE_MODEL_DEEP`, `CLAUDE_MODEL_AGENT`, `CLAUDE_MODEL_FALLBACKS` | Model per job (see *Claude AI layer*). |
+| `AI_ENABLED` | `0` switches Claude off without removing the key. |
+| `IE_CONNECTORS` | Comma-separated connector ids shown in the wizard (max 10). |
 
 ## Notes and limits
 

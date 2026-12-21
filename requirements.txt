@@ -9,7 +9,7 @@ statsmodels>=0.14   # forecasting models (exponential smoothing, Theta, Holt-Win
 joblib>=1.3
 SQLAlchemy>=2.0
 rapidfuzz>=3.6
-httpx>=0.27
+httpx>=0.27              # also used for the Claude (Anthropic) API
 openpyxl>=3.1
 cryptography>=42
 # --- source connectors (Data Connection Wizard) ---
@@ -17,6 +17,8 @@ pymysql>=1.1            # MySQL, AWS RDS MySQL
 psycopg2-binary>=2.9    # PostgreSQL (also Redshift)
 pymssql>=2.3            # Microsoft SQL Server
 oracledb>=2.0           # Oracle (thin mode, no client install)
+hdbcli>=2.20            # SAP HANA / HANA Cloud
+sqlalchemy-hana>=2.0
 tableauserverclient>=0.30
 simple-salesforce>=1.12.5
 python-dotenv

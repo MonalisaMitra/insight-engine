@@ -1,4 +1,4 @@
-"""The optional Qwen layer, tested against a fake model (no network, no API key needed)."""
+"""The Claude layer and the Insights Agent, tested against a scripted fake Claude (no network, no API key needed)."""
 import json
 import os
 import tempfile
@@ -9,8 +9,10 @@ os.environ.setdefault("IE_DATA_DIR", tempfile.mkdtemp(prefix="ie_test_"))
 import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
-from app import llm  # noqa: E402
+from app import agent, llm  # noqa: E402
 from app.main import app  # noqa: E402
+
+KEYS = ("ANTHROPIC_API_KEY", "CLAUDE_API_KEY")
 
 
 @pytest.fixture(scope="module")
@@ -25,273 +27,287 @@ def client():
 
 
 @pytest.fixture(autouse=True)
-def _fresh_ai_status():
+def _fresh_ai_status(monkeypatch):
+    for k in KEYS + ("ANTHROPIC_BASE_URL", "CLAUDE_MODEL", "CLAUDE_MODEL_FAST", "CLAUDE_MODEL_DEEP", "CLAUDE_MODEL_AGENT", "AI_ENABLED"):
+        monkeypatch.delenv(k, raising=False)
     llm.STATUS.update(blocked_until=0.0, blocked_status=None, ok=None, error=None)
+    llm._CATALOG.update(at=0, models=[])
     yield
     llm.STATUS.update(blocked_until=0.0, blocked_status=None)
 
 
+def _msg(text="", uses=None, model="claude-test"):
+    content = ([{"type": "text", "text": text}] if text else []) + [
+        {"type": "tool_use", "id": f"tu{i}", "name": n, "input": a} for i, (n, a) in enumerate(uses or [])]
+    return {"text": text, "tool_uses": [{"id": f"tu{i}", "name": n, "input": a} for i, (n, a) in enumerate(uses or [])],
+            "content": content, "stop_reason": "tool_use" if uses else "end_turn", "_model": model}
+
+
 @pytest.fixture
-def fake_qwen(monkeypatch):
-    """Replaces the HTTP call with a scripted model and records what it was sent."""
-    calls = []
-    script = {}
+def fake_claude(monkeypatch):
+    """Replaces llm.chat with a scripted Claude and records what it was sent."""
+    calls, script = [], {}
 
     def fake_chat(messages, **kw):
         calls.append({"messages": messages, **kw})
-        out = _fake_reply(messages, kw)
-        out["_model"] = kw.get("model") or f"model-for-{kw.get('task', 'chat')}"
-        return out
-
-    def _fake_reply(messages, kw):
-        sysmsg = messages[0]["content"]
+        sysmsg = kw.get("system", "")
+        model = kw.get("model") or f"model-for-{kw.get('task', 'chat')}"
         if sysmsg.startswith("You route"):
-            return {"content": json.dumps(script.get("route", {"action": "chat"}))}
+            return _msg(json.dumps(script.get("route", {"action": "chat"})), model=model)
         if sysmsg.startswith("You are a senior business analyst"):
-            if script.get("insight_text"):
-                return {"content": script["insight_text"]}
-            return {"content": json.dumps({"summary": "Revenue is **up**. Focus on the West.",
-                                           "recommendations": ["Grow the West."], "risks": ["West concentration."],
-                                           "next_questions": ["revenue by product in West"]})}
-        if sysmsg.startswith("You are Insight Engine's AI analyst"):
-            if kw.get("tools") and not any(m["role"] == "tool" for m in messages):
-                return {"content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {
-                    "name": "run_analysis", "arguments": json.dumps({"question": "revenue by region"})}}]}
-            tool_out = next(m["content"] for m in messages if m["role"] == "tool")
-            return {"content": "Here is what I found.\n- evidence: " + json.loads(tool_out)["headline"][:40]}
-        return {"content": "OK"}
+            return _msg(script.get("insight_text") or json.dumps(
+                {"summary": "Revenue is **up**. Focus on the West.", "recommendations": ["Grow the West."],
+                 "risks": ["West concentration."], "next_questions": ["revenue by product in West"]}), model=model)
+        if "AI analyst" in sysmsg:
+            tool_results = [b for m in messages if isinstance(m["content"], list) for b in m["content"] if b.get("type") == "tool_result"]
+            if kw.get("tools") and not tool_results:
+                return _msg(uses=[("run_analysis", {"question": "revenue by region"})], model=model)
+            return _msg("Here is what I found.\n- evidence: " + json.loads(tool_results[0]["content"])["headline"][:40], model=model)
+        if "Halsa Insights Agent" in sysmsg:
+            done = {b["tool_use_id"] for m in messages if isinstance(m["content"], list) for b in m["content"] if b.get("type") == "tool_result"}
+            plan = script.get("agent_plan", [("list_data", {}), ("key_drivers", {"target": "profit"}), ("forecast", {"periods": 3})])
+            if len(done) < len(plan):
+                n, a = plan[len(done)]
+                m = _msg(uses=[(n, a)], model=model)
+                m["tool_uses"][0]["id"] = m["content"][0]["id"] = f"step{len(done)}"
+                return m
+            return _msg(uses=[("submit_brief", {"headline": "Discount is eating profit.", "executive_summary": "Summary.",
+                                                "findings": [{"title": "t", "detail": "d", "impact": "high", "category": "profitability"}] * 3,
+                                                "decisions": [{"action": "Cap discounts", "why": "evidence", "priority": "now"}] * 2})],
+                        model=model)
+        return _msg("OK", model=model)
 
-    monkeypatch.setenv("QWEN_API_KEY", "test-key")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
     monkeypatch.setattr(llm, "chat", fake_chat)
     return calls, script
 
 
-def test_ai_off_without_key(client, monkeypatch):
-    for k in ("AI_API_KEY", "OLLAMA_API_KEY", "QWEN_API_KEY", "DASHSCOPE_API_KEY"):
-        monkeypatch.delenv(k, raising=False)
+def _wait(client, jid, timeout=90):
+    for _ in range(int(timeout * 4)):
+        j = client.get(f"/api/agent/jobs/{jid}").json()
+        if j["status"] != "running":
+            return j
+        time.sleep(0.25)
+    raise AssertionError("agent did not finish")
+
+
+# ------------------------------------------------------------------ Claude layer
+def test_ai_off_without_key(client):
     assert client.get("/api/ai/status").json()["enabled"] is False
     r = client.post("/api/ask", json={"question": "total revenue", "session_id": "ai0", "mode": "ai"}).json()
-    assert "ai_answer" not in r and r["headline"]          # falls back to the engine
+    assert "ai_answer" not in r and r["headline"]
     assert client.post("/api/ai/summary", json={"question": "x", "result": {}}).status_code == 400
 
 
-def test_summary_uses_only_engine_facts(client, fake_qwen):
-    calls, _ = fake_qwen
-    res = client.post("/api/ask", json={"question": "revenue by region", "session_id": "ai1"}).json()
+def test_claude_defaults(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+    assert llm.enabled() and llm.provider() == "Claude (Anthropic)"
+    assert llm.task_model("chat") == "claude-sonnet-5-5" and llm.task_model("fast") == "claude-haiku-5-5"
+    assert llm.task_model("agent") == "claude-opus-5-5"
+    monkeypatch.setenv("CLAUDE_MODEL_AGENT", "claude-sonnet-5-5")
+    assert llm.task_model("agent") == "claude-sonnet-5-5"
+    monkeypatch.setenv("AI_ENABLED", "0")
+    assert not llm.enabled()
+
+
+def test_http_payload_is_anthropic_messages_api(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test")
+    sent = {}
+
+    class R:
+        status_code = 200
+        text = ""
+
+        def json(self):
+            return {"model": "claude-sonnet-5-5", "stop_reason": "tool_use", "content": [
+                {"type": "text", "text": "Let me check."},
+                {"type": "tool_use", "id": "t1", "name": "run_analysis", "input": {"question": "revenue by region"}}]}
+
+    def post(url, headers, json, timeout):
+        sent.update(url=url, headers=headers, body=json)
+        return R()
+    monkeypatch.setattr(llm.httpx, "post", post)
+    m = llm.chat([{"role": "user", "content": "hi"}], system="sys", tools=llm.TOOLS)
+    assert sent["url"].endswith("/v1/messages") and sent["headers"]["x-api-key"] == "sk-test"
+    assert sent["headers"]["anthropic-version"] == "2023-06-01"
+    assert sent["body"]["system"] == "sys" and sent["body"]["tools"][0]["input_schema"]["required"] == ["question"]
+    assert m["text"] == "Let me check." and m["tool_uses"][0]["input"]["question"] == "revenue by region"
+
+
+def test_summary_uses_only_engine_facts(client, fake_claude):
+    calls, _ = fake_claude
+    res = client.post("/api/ask", json={"question": "revenue by region", "session_id": "ai1", "mode": "engine"}).json()
     r = client.post("/api/ai/summary", json={"question": "revenue by region", "result": res}).json()
-    assert "Focus on the West" in r["summary"]
-    sent = calls[-1]["messages"][1]["content"]
+    assert "Focus on the West" in r["summary"] and r["recommendations"] == ["Grow the West."]
+    sent = calls[-1]["messages"][0]["content"]
     assert "Facts (JSON)" in sent and res["headline"].replace("**", "")[:20] in sent
 
 
-def test_ai_chat_calls_engine_for_numbers(client, fake_qwen):
-    calls, _ = fake_qwen
-    r = client.post("/api/ask", json={"question": "what should I focus on?", "session_id": "ai2", "mode": "ai"}).json()
-    assert r["ai_answer"].startswith("Here is what I found")
-    assert r["ai_analyses"][0]["question"] == "revenue by region"
-    assert r["charts"] or r["table"]                      # the engine's chart/table is shown with the answer
-    assert "Table `" in calls[0]["messages"][0]["content"]  # schema context, not raw rows
-
-
-def test_fallback_rewrites_unclear_question(client, fake_qwen):
-    calls, script = fake_qwen
-    script["route"] = {"action": "analysis", "question": "revenue by region"}
-    r = client.post("/api/ask", json={"question": "zzqx blorp gizmo?", "session_id": "ai3"}).json()
-    assert any("AI rephrased" in n for n in r["notes"])
-    assert r["interpretation"]["intent"] == "breakdown"
-    assert r["interpretation"]["question"] == "zzqx blorp gizmo?"
-
-
-def test_engine_mode_never_calls_ai(client, fake_qwen):
-    calls, _ = fake_qwen
-    client.post("/api/ask", json={"question": "zzqx blorp gizmo?", "session_id": "ai4", "mode": "engine"})
-    assert not calls
-
-
-def test_ai_error_falls_back_to_engine(client, monkeypatch):
-    monkeypatch.setenv("QWEN_API_KEY", "bad")
-
-    def boom(*a, **k):
-        raise llm.AIError("Qwen rejected the API key (401).")
-    monkeypatch.setattr(llm, "chat", boom)
-    r = client.post("/api/ask", json={"question": "total revenue", "session_id": "ai5", "mode": "ai"}).json()
-    assert r["headline"] and "ai_answer" not in r
-
-
-def test_provider_settings(monkeypatch):
-    for k in ("AI_API_KEY", "OLLAMA_API_KEY", "QWEN_API_KEY", "DASHSCOPE_API_KEY", "AI_BASE_URL", "QWEN_BASE_URL", "AI_MODEL", "QWEN_MODEL"):
-        monkeypatch.delenv(k, raising=False)
-    monkeypatch.setenv("AI_API_KEY", "k")
-    monkeypatch.setenv("AI_BASE_URL", "https://ollama.com/v1/")
-    monkeypatch.setenv("AI_MODEL", "deepseek-v4.1-flash")
-    assert (llm.base_url(), llm.model_name(), llm.provider()) == ("https://ollama.com/v1", "deepseek-v4.1-flash", "Ollama Cloud")
-
-
-def test_business_insight_fields(client, fake_qwen):
-    calls, script = fake_qwen
-    res = client.post("/api/ask", json={"question": "revenue by region", "session_id": "bi", "mode": "engine"}).json()
-    r = client.post("/api/ai/summary", json={"question": "revenue by region", "result": res}).json()
-    assert r["summary"].startswith("Revenue is") and r["recommendations"] == ["Grow the West."]
-    assert r["risks"] == ["West concentration."] and r["next_questions"] and r["model"]
-    assert calls[-1]["json_mode"] is True
+def test_business_insight_plain_text_fallback(client, fake_claude):
+    _, script = fake_claude
     script["insight_text"] = "Plain text, not JSON."
+    res = client.post("/api/ask", json={"question": "revenue by region", "session_id": "bi", "mode": "engine"}).json()
     r = client.post("/api/ai/summary", json={"question": "revenue by region", "result": res}).json()
     assert r["summary"] == "Plain text, not JSON." and r["recommendations"] == []
 
 
-def test_ollama_cloud_defaults_and_no_credit_message(monkeypatch):
-    for k in ("AI_API_KEY", "QWEN_API_KEY", "DASHSCOPE_API_KEY", "AI_BASE_URL", "QWEN_BASE_URL", "AI_MODEL", "QWEN_MODEL"):
-        monkeypatch.delenv(k, raising=False)
-    monkeypatch.setenv("OLLAMA_API_KEY", "k")
-    assert llm.enabled() and llm.base_url() == "https://ollama.com/v1" and llm.model_name() == "deepseek-v4.1-flash"
-    msg = llm._explain(402, '{"error":{"message":"Add usage credits or subscribe"}}')
-    assert "no usage credits" in msg and "ollama.com/plans" in msg
+def test_ai_chat_calls_engine_with_tool_use(client, fake_claude):
+    calls, _ = fake_claude
+    r = client.post("/api/ask", json={"question": "what should I focus on?", "session_id": "ai2", "mode": "ai"}).json()
+    assert r["ai_answer"].startswith("Here is what I found")
+    assert r["ai_analyses"][0]["question"] == "revenue by region"
+    assert r["charts"] or r["table"]
+    assert "Table `" in calls[0]["system"]
+    second = calls[1]["messages"]
+    assert second[-2]["role"] == "assistant" and second[-1]["content"][0]["type"] == "tool_result"
 
 
-# ---------------------------------------------------------------- several models
-AI_VARS = ("AI_LOCAL", "AI_API_KEY", "OLLAMA_API_KEY", "GEMINI_API_KEY", "QWEN_API_KEY", "DASHSCOPE_API_KEY", "AI_BASE_URL", "QWEN_BASE_URL",
-           "AI_MODEL", "QWEN_MODEL", "AI_MODEL_FAST", "AI_MODEL_INSIGHT", "AI_MODEL_DEEP", "AI_MODEL_FALLBACKS")
+def test_fallback_rewrites_unclear_question(client, fake_claude):
+    _, script = fake_claude
+    script["route"] = {"action": "analysis", "question": "revenue by region"}
+    r = client.post("/api/ask", json={"question": "zzqx blorp gizmo?", "session_id": "ai3"}).json()
+    assert any("AI rephrased" in n for n in r["notes"])
+    assert r["interpretation"]["intent"] == "breakdown"
 
 
-@pytest.fixture
-def ollama_env(monkeypatch):
-    for k in AI_VARS:
-        monkeypatch.delenv(k, raising=False)
-    monkeypatch.setenv("AI_API_KEY", "k")
-    monkeypatch.setenv("AI_BASE_URL", "https://ollama.com/v1")
-    monkeypatch.setenv("AI_MODEL", "chat-model")
-    return monkeypatch
+def test_engine_mode_never_calls_ai(client, fake_claude):
+    calls, _ = fake_claude
+    client.post("/api/ask", json={"question": "zzqx blorp gizmo?", "session_id": "ai4", "mode": "engine"})
+    assert not calls
 
 
-def test_each_task_has_its_own_model(ollama_env):
-    assert llm.task_model("chat") == "chat-model"
-    assert llm.task_model("insight") == "chat-model"
-    assert llm.task_model("fast") == "gpt-oss:20b" and llm.task_model("deep") == "kimi-k2.6"
-    ollama_env.setenv("AI_MODEL_FAST", "tiny")
-    ollama_env.setenv("AI_MODEL_DEEP", "big")
-    ollama_env.setenv("AI_MODEL_FALLBACKS", "spare1, spare2")
-    assert llm.candidates("fast") == ["tiny", "chat-model", "spare1", "spare2"]
-    assert llm.candidates("deep", model="picked") == ["picked", "big", "chat-model", "spare1", "spare2"]
-    assert llm.status()["models"] == {"fast": "tiny", "insight": "chat-model", "chat": "chat-model", "deep": "big"}
-
-
-def test_falls_back_to_next_model_when_one_is_missing(ollama_env):
-    ollama_env.setenv("AI_MODEL_FALLBACKS", "spare")
-    tried = []
-
-    def fake_call(model, *a):
-        tried.append(model)
-        if model != "spare":
-            raise llm.AIError("not found", 404, model)
-        return {"content": "hi", "_model": model}
-    ollama_env.setattr(llm, "_call", fake_call)
-    m = llm.chat([{"role": "user", "content": "x"}], task="fast")
-    assert m["_model"] == "spare" and tried == ["gpt-oss:20b", "chat-model", "spare"]
-
-
-def test_account_errors_stop_without_trying_other_models(ollama_env):
-    tried = []
-
-    def fake_call(model, *a):
-        tried.append(model)
-        raise llm.AIError("no credits", 402, model)
-    ollama_env.setattr(llm, "_call", fake_call)
-    with pytest.raises(llm.AIError):
-        llm.chat([{"role": "user", "content": "x"}])
-    assert tried == ["chat-model"]
-
-
-def test_deep_analysis_and_model_pick(client, fake_qwen, monkeypatch):
-    calls, _ = fake_qwen
-    monkeypatch.setenv("AI_MODEL", "chat-model")
+def test_deep_mode_uses_deep_model_and_prompt(client, fake_claude):
+    calls, _ = fake_claude
     r = client.post("/api/ask", json={"question": "how is the business doing?", "session_id": "deep", "mode": "deep"}).json()
     assert r["ai"]["mode"] == "deep" and r["ai_answer"]
-    first = next(c for c in calls if "AI analyst" in c["messages"][0]["content"])
-    assert first["task"] == "deep" and "DEEP ANALYSIS MODE" in first["messages"][0]["content"]
-    calls.clear()
-    client.post("/api/ask", json={"question": "what should I focus on?", "session_id": "pick", "mode": "ai",
-                                  "ai_model": "chat-model"})
-    assert calls[0]["model"] == "chat-model"
-    calls.clear()
-    client.post("/api/ask", json={"question": "what should I focus on?", "session_id": "pick2", "mode": "ai",
-                                  "ai_model": "not-a-known-model"})
-    assert calls[0]["model"] is None          # unknown names are ignored: Auto is used
+    assert calls[0]["task"] == "deep" and "DEEP ANALYSIS MODE" in calls[0]["system"]
 
 
-def test_models_endpoint_falls_back_to_configured(client, ollama_env):
-    def offline(*a, **k):
-        raise llm.httpx.ConnectError("offline")
-    ollama_env.setattr(llm.httpx, "get", offline)
-    llm._CATALOG.update(at=0, models=[])
-    r = client.get("/api/ai/models?refresh=true").json()
-    ids = [m["id"] for m in r["models"]]
-    assert r["enabled"] and "chat-model" in ids and "kimi-k2.6" in ids and r["tasks"]["deep"] == "kimi-k2.6"
+def test_account_errors_pause_ai(client, monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "bad")
+    tried = []
 
-
-def test_no_credits_pauses_ai_instead_of_retrying_every_answer(client, ollama_env):
-    calls = []
-
-    def no_credits(model, *a):
-        calls.append(model)
-        raise llm.AIError("no usage credits (402)", 402, model)
-    ollama_env.setattr(llm, "_call", no_credits)
+    def no_credit(model, *a):
+        tried.append(model)
+        raise llm.AIError("no credit", 402, model)
+    monkeypatch.setattr(llm, "_call", no_credit)
     res = client.post("/api/ask", json={"question": "revenue by region", "session_id": "nc", "mode": "engine"}).json()
-    r1 = client.post("/api/ai/summary", json={"question": "q", "result": res})
-    r2 = client.post("/api/ai/summary", json={"question": "q", "result": res})
-    assert r1.status_code == 503 and r2.status_code == 503 and "402" in r2.json()["detail"]
-    assert len(calls) == 1                                 # the second answer didn't call the provider again
-    assert client.get("/api/ai/status").json()["blocked"] is True
+    assert client.post("/api/ai/summary", json={"question": "q", "result": res}).status_code == 503
+    assert client.post("/api/ai/summary", json={"question": "q", "result": res}).status_code == 503
+    assert len(tried) == 1 and client.get("/api/ai/status").json()["blocked"] is True
     r = client.post("/api/ask", json={"question": "what should I focus on?", "session_id": "nc2", "mode": "ai"}).json()
-    assert r["headline"] and "ai_answer" not in r          # chat still answers, from the engine
-    ollama_env.setattr(llm, "_call", lambda model, *a: {"content": "OK", "_model": model})
-    assert client.get("/api/ai/status?check=true").json()["ok"] is True   # Retry clears the pause
-    assert client.get("/api/ai/status").json()["blocked"] is False
+    assert r["headline"] and "ai_answer" not in r
+    monkeypatch.setattr(llm, "_call", lambda model, *a: _msg("OK", model=model))
+    assert client.get("/api/ai/status?check=true").json()["ok"] is True
 
 
-def test_gemini_free_tier_setup(monkeypatch):
-    for k in AI_VARS:
-        monkeypatch.delenv(k, raising=False)
-    monkeypatch.setenv("GEMINI_API_KEY", "g")
-    assert llm.enabled() and llm.provider() == "Google Gemini"
-    assert llm.base_url() == "https://generativelanguage.googleapis.com/v1beta/openai"
-    assert llm.model_name() == "gemini-3.8-flash" and llm.task_model("deep") == "gemini-3.8-flash"
-    assert llm.fallbacks() == []
+def test_missing_model_falls_back_to_next(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+    monkeypatch.setenv("CLAUDE_MODEL", "claude-gone")
+    tried = []
+
+    def fake_call(model, *a):
+        tried.append(model)
+        if model == "claude-gone":
+            raise llm.AIError("not found", 404, model)
+        return _msg("hi", model=model)
+    monkeypatch.setattr(llm, "_call", fake_call)
+    assert llm.chat([{"role": "user", "content": "x"}])["_model"] == "claude-sonnet-5-5"
+    assert tried[:2] == ["claude-gone", "claude-sonnet-5-5"]
 
 
-def test_free_local_ollama_needs_no_key(monkeypatch):
-    for k in AI_VARS:
-        monkeypatch.delenv(k, raising=False)
-    monkeypatch.setenv("AI_BASE_URL", "http://localhost:11434/v1")
-    assert llm.enabled() and llm.is_local() and llm.provider() == "Ollama (local, free)"
-    assert llm.model_name() == "qwen3:4b" and llm.task_model("deep") == "qwen3:4b" and llm.fallbacks() == []
-    monkeypatch.setenv("AI_MODEL", "llama3.2:3b")
-    assert all(llm.task_model(t) == "llama3.2:3b" for t in llm.TASKS)
+def test_error_messages_are_readable():
+    assert "console.anthropic.com" in llm._explain(401, '{"error":{"type":"authentication_error","message":"invalid x-api-key"}}', "m")[0]
+    msg, st = llm._explain(400, '{"error":{"type":"invalid_request_error","message":"Your credit balance is too low"}}', "m")
+    assert st == 402 and "credit" in msg
 
 
-def test_local_ollama_never_uses_cloud_models(client, monkeypatch):
-    for k in AI_VARS:
-        monkeypatch.delenv(k, raising=False)
-    monkeypatch.setenv("AI_BASE_URL", "http://localhost:11434/v1")
-    monkeypatch.setenv("AI_MODEL", "qwen3:4b")
-    monkeypatch.setenv("AI_MODEL_FALLBACKS", "kimi-k2.6:cloud,gpt-oss:120b-cloud,llama3.2:3b")
-    assert llm.candidates("chat", model="glm-5:cloud") == ["qwen3:4b", "llama3.2:3b"]
+# ------------------------------------------------------------------ Insights Agent
+def test_agent_with_claude_runs_ml_tools_and_returns_brief(client, fake_claude):
+    calls, _ = fake_claude
+    r = client.post("/api/agent/run", json={"question": "where are we losing profit?"}).json()
+    assert r["ai"] is True
+    j = _wait(client, r["job_id"])
+    assert j["status"] == "done", j.get("error")
+    b = j["result"]
+    assert b["headline"] == "Discount is eating profit." and b["mode"] == "claude"
+    assert [s["tool"] for s in j["steps"]][:3] == ["list_data", "key_drivers", "forecast"]
+    assert any(m["purpose"] for m in b["models"]) and b["charts"]
+    assert any("R²" == (m.get("metric")) for m in b["models"])
+    tool_results = [blk for m in calls[-1]["messages"] if isinstance(m["content"], list) for blk in m["content"]
+                    if blk.get("type") == "tool_result"]
+    assert "charts" not in tool_results[1]["content"]            # chart payloads stay out of the prompt
+    assert calls[0]["task"] == "agent" and "where are we losing profit?" in calls[0]["messages"][0]["content"]
+
+
+def test_agent_without_claude_builds_brief_from_ml(client):
+    r = client.post("/api/agent/run", json={}).json()
+    assert r["ai"] is False
+    j = _wait(client, r["job_id"])
+    assert j["status"] == "done", j.get("error")
+    b = j["result"]
+    assert b["mode"] == "built-in" and len(b["findings"]) >= 3 and len(b["decisions"]) >= 2
+    assert {s["tool"] for s in j["steps"]} >= {"forecast", "key_drivers", "segment", "detect_anomalies"}
+
+
+def test_agent_falls_back_when_claude_fails(client, monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+
+    def boom(*a, **k):
+        raise llm.AIError("Claude rejected the API key (401).", 401)
+    monkeypatch.setattr(llm, "chat", boom)
+    j = _wait(client, client.post("/api/agent/run", json={}).json()["job_id"])
+    assert j["status"] == "done" and j["result"]["mode"] == "built-in" and "401" in j["result"]["notice"]
+
+
+def test_agent_tool_errors_are_reported_not_fatal(client, fake_claude):
+    _, script = fake_claude
+    script["agent_plan"] = [("key_drivers", {"target": "no_such_column_xyz", "table": "marketing_spend"}),
+                            ("unknown_tool", {})]
+    j = _wait(client, client.post("/api/agent/run", json={}).json()["job_id"])
+    assert j["status"] == "done"
+    assert j["steps"][1]["state"] == "error"
+
+
+def test_unknown_agent_job_is_404(client):
+    assert client.get("/api/agent/jobs/nope").status_code == 404
+    assert agent.get("nope") is None
+
+
+# ------------------------------------------------------------------ connectors
+def test_wizard_shows_ten_connectors_with_logos(client):
+    types = client.get("/api/source-types").json()["types"]
+    shown = [t for t in types if not t["hidden"]]
+    assert [t["id"] for t in shown] == ["salesforce", "sf_data_cloud", "tableau", "powerbi", "excel", "csv", "oracle",
+                                        "sap_hana", "mssql", "snowflake"]
+    assert all(t["logo"] for t in shown)
+    assert any(t["id"] == "sqlite" and t["hidden"] for t in types)     # saved demo connection keeps working
+
+
+def test_connector_list_is_configurable(monkeypatch):
+    from app import sources
+    monkeypatch.setenv("IE_CONNECTORS", "excel,csv,nope,powerbi")
+    assert sources.visible_ids() == ["excel", "csv", "powerbi"]
+
+
+def test_sap_hana_url_and_powerbi_needs_credentials():
+    from app import powerbi, sources
+    url, _ = sources.db_url("sap_hana", {"host": "h.hanacloud.ondemand.com", "username": "u", "password": "p"})
+    assert url.drivername == "hana+hdbcli" and url.port == 443 and url.query["encrypt"] == "true"
+    with pytest.raises(ValueError, match="Tenant ID"):
+        powerbi.list_objects({"auth_mode": "Service principal"})
+
+
+def test_powerbi_dax_columns_are_cleaned(monkeypatch):
+    from app import powerbi
 
     class R:
-        def raise_for_status(self): pass
-        def json(self): return {"data": [{"id": "qwen3:4b"}, {"id": "kimi-k2.6:cloud"}, {"id": "llama3.2:3b"}]}
-    monkeypatch.setattr(llm.httpx, "get", lambda *a, **k: R())
-    monkeypatch.setattr(llm.httpx, "post", lambda *a, **k: type("S", (), {"json": lambda self: {"capabilities": ["tools"]}})())
-    llm._CATALOG.update(at=0, models=[])
-    ids = [m["id"] for m in client.get("/api/ai/models?refresh=true").json()["models"]]
-    assert ids == ["llama3.2:3b", "qwen3:4b"]
+        status_code = 200
 
-
-def test_ollama_on_your_mac_through_a_tunnel(monkeypatch):
-    for k in AI_VARS:
-        monkeypatch.delenv(k, raising=False)
-    monkeypatch.setenv("AI_BASE_URL", "https://monalisa-ai.ngrok-free.app/v1")
-    assert llm.enabled() and llm.is_local() and llm.model_name() == "qwen3:4b"
-    assert llm.provider() == "Ollama (local, free)" and llm.candidates("chat", "kimi-k2.6:cloud") == ["qwen3:4b"]
-    monkeypatch.setenv("AI_BASE_URL", "https://ai.example.com/v1")
-    monkeypatch.setenv("AI_LOCAL", "1")
-    assert llm.enabled() and llm.is_local()
+        def json(self):
+            return {"results": [{"tables": [{"rows": [{"Sales[Amount]": 10, "Sales[Region]": "West"}]}]}]}
+    monkeypatch.setattr(powerbi.httpx, "post", lambda *a, **k: R())
+    cl = powerbi.Client.__new__(powerbi.Client)
+    cl.h = {}
+    df = cl.dax("g", "d", "EVALUATE 'Sales'")
+    assert list(df.columns) == ["Amount", "Region"]

@@ -1,1 +1,1 @@
-Brand icons from Simple Icons (CC0-1.0, simpleicons.org) and Devicon (MIT, devicon.dev). All logos are trademarks of their owners and are used only to identify the connector. To add or replace a logo, drop <connector_id>.svg (or .png) in this folder.
+Brand icons from Simple Icons (CC0-1.0, simpleicons.org), Devicon (MIT, devicon.dev) and gilbarbara/logos (CC0-1.0). All logos are trademarks of their owners and are used only to identify the connector. To add or replace a logo, drop <connector_id>.svg (or .png) in this folder.

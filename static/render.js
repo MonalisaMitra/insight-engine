@@ -1,8 +1,8 @@
 /* Shared rendering: answers, Pulse insights, charts. Used by the app and the public share page. */
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
-const PALETTE = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"];
-const NEG = "#ec4647";
+const PALETTE = ["#13756E", "#E39B2E", "#3D6FB6", "#9A5BB5", "#5FA36A", "#C9604A", "#2BA3B5", "#7A8A3C"];
+const NEG = "#B9412B";
 
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const md = (s) => esc(s).replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>").replace(/\*(.+?)\*/g, "<em>$1</em>");
@@ -23,7 +23,7 @@ function mdBlock(text) {
   close();
   return out.join("");
 }
-const aiBadge = (model) => `<span class="ai-badge" title="Written by ${esc(model || "AI")}">✨ AI${model ? " · " + esc(model) : ""}</span>`;
+const aiBadge = (model) => `<span class="ai-badge" title="Written by ${esc(model || "Claude")}">Claude${model ? " · " + esc(model) : ""}</span>`;
 
 function setAiSummary(card, text, model, extra = null) {
   let box = $(".ai-summary", card);
@@ -66,6 +66,7 @@ function applyChartTheme() {
 
 /* ------------------------------------------------------------------ answer card */
 function renderAnswerCard(res, question, opts = {}) {
+  if (res && res.agent_brief) return renderBrief(res.agent_brief, opts);
   const card = document.createElement("article");
   card.className = "answer";
   card.innerHTML = `<div class="headline"></div><div class="notes"></div><div class="filters"></div><div class="kpis"></div>
@@ -77,7 +78,7 @@ function renderAnswerCard(res, question, opts = {}) {
   if (res.ai_answer) {
     const ai = document.createElement("div");
     ai.className = "ai-answer";
-    ai.innerHTML = aiBadge(res.ai?.model) + (res.ai?.mode === "deep" ? `<span class="ai-badge deep">🧠 Deep analysis</span>` : "") + mdBlock(res.ai_answer) +
+    ai.innerHTML = aiBadge(res.ai?.model) + (res.ai?.mode === "deep" ? `<span class="ai-badge deep">Deep analysis</span>` : "") + mdBlock(res.ai_answer) +
       ((res.ai_analyses || []).length ? `<details class="ai-steps"><summary>How I worked this out (${res.ai_analyses.length} ${res.ai_analyses.length === 1 ? "analysis" : "analyses"})</summary><ul>${
         res.ai_analyses.map((a) => `<li><b>${esc(a.question)}</b> — ${md(a.headline)}</li>`).join("")}</ul></details>` : "");
     $(".headline", card).replaceWith(ai);
@@ -161,7 +162,7 @@ function renderPulse(box, p, opts = {}) {
   head.appendChild(metricTile(p));
   const sum = document.createElement("div");
   sum.className = "summary-box";
-  sum.innerHTML = `<div class="summary-title">◆ INSIGHTS SUMMARY</div>` + (p.summary || []).map((s) => `<p>${md(s)}</p>`).join("");
+  sum.innerHTML = `<div class="summary-title">Insights summary</div>` + (p.summary || []).map((s) => `<p>${md(s)}</p>`).join("");
   head.appendChild(sum);
   box.appendChild(head);
   const cards = (p.cards || []).filter((c) => c.type !== "pop");
@@ -269,3 +270,44 @@ function setTheme(t) {
   document.documentElement.dataset.theme = t;
   if (window.Chart) applyChartTheme();
 })();
+
+/* ------------------------------------------------------------------ Insights Agent brief */
+const PRIORITY = { now: "Act now", next: "Next", later: "Later" };
+function renderBrief(b, opts = {}) {
+  const el = document.createElement("article");
+  el.className = "brief";
+  const list = (items) => (items || []).map((i) => `<li>${md(i)}</li>`).join("");
+  const kpis = (b.kpis || []).map((k) => `<div class="kpi ${esc(k.tone || "")}"><div class="label">${esc(k.label)}</div>
+    <div class="value">${esc(k.value)}</div>${k.context ? `<div class="sub">${esc(k.context)}</div>` : ""}</div>`).join("");
+  const findings = (b.findings || []).map((f) => `<div class="finding"><div><span class="impact ${esc(f.impact)}">${esc((f.impact || "").replace(/^./, (c) => c.toUpperCase()))} impact</span></div>
+    <div><b>${md(f.title)}</b><p>${md(f.detail)}</p>${f.category ? `<small>${esc(f.category)}</small>` : ""}</div></div>`).join("");
+  const decisions = (b.decisions || []).map((d) => `<div class="decision">
+    <div class="when"><span>${esc(PRIORITY[d.priority] || d.priority || "")}</span><span>${esc(d.owner || "")}</span></div>
+    <b>${md(d.action)}</b><p>${md(d.why || "")}</p>${d.expected_impact ? `<p class="gain">${md(d.expected_impact)}</p>` : ""}</div>`).join("");
+  const models = (b.models || []).map((m) => `<tr><td>${esc(m.purpose)}${m.target ? ` <span class="muted">· ${esc(m.target)}</span>` : ""}</td>
+    <td>${esc(m.name || "")}</td><td>${m.score === null || m.score === undefined ? "–" : `${esc(m.metric || "")} ${esc(m.metric && /WAPE/.test(m.metric) ? (m.score * 100).toFixed(1) + "%" : m.score)}`}</td>
+    <td>${m.quality ? `<span class="qual ${esc(m.quality)}">${esc(m.quality)}</span>` : ""}</td></tr>`).join("");
+  const by = b.mode === "claude" ? aiBadge(b.model) : `<span class="ai-badge" title="Built-in ML models">Built-in ML models</span>`;
+  el.innerHTML = `<div class="brief-top">${by}<span class="muted small">${b.elapsed_s ? `Investigated in ${b.elapsed_s}s` : ""}</span></div>
+    ${b.notice ? `<div class="brief-notice">${esc(b.notice)}</div>` : ""}
+    <h2 class="brief-headline">${md(b.headline)}</h2>
+    <p class="brief-summary">${md(b.executive_summary || "")}</p>
+    ${kpis ? `<div class="kpis">${kpis}</div>` : ""}
+    ${decisions ? `<h3>Decisions to take</h3><div class="decisions">${decisions}</div>` : ""}
+    ${findings ? `<h3>What the data shows</h3><div class="findings">${findings}</div>` : ""}
+    <div class="charts-wrap"></div>
+    <div class="brief-cols">
+      ${(b.risks || []).length ? `<div><h3>Risks to watch</h3><ul class="plain">${list(b.risks)}</ul></div>` : ""}
+      ${(b.next_questions || []).length ? `<div><h3>Questions to ask next</h3><div class="chips followups nq"></div></div>` : ""}
+    </div>
+    ${models ? `<details class="details"><summary>Models used and how accurate they were</summary>
+      <div class="tablewrap"><table class="models"><thead><tr><th>Job</th><th>Model</th><th>Held-out accuracy</th><th>Quality</th></tr></thead><tbody>${models}</tbody></table></div></details>` : ""}`;
+  if ((b.charts || []).length) {
+    const wrap = $(".charts-wrap", el);
+    wrap.innerHTML = `<h3>Evidence</h3><div class="charts"></div>`;
+    b.charts.forEach((c) => $(".charts", wrap).appendChild(chartCard(c)));
+  }
+  const nq = $(".nq", el);
+  if (nq) (b.next_questions || []).forEach((q) => nq.appendChild(opts.chip ? opts.chip(q) : Object.assign(document.createElement("span"), { className: "chip", textContent: q })));
+  return el;
+}

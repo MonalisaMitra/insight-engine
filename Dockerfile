@@ -1,12 +1,11 @@
-# Insight Engine: self-contained image. Runs anywhere Docker runs (Render, Railway, Fly.io, a VM...).
-#   docker build -t insight-engine .
-#   docker run -p 8000:8000 --env-file .env -v ie-data:/app/data insight-engine
-# Secrets (OLLAMA_API_KEY, database passwords...) are passed at run time, never baked into the image.
+# Data Insights powered by Halsa: self-contained image. Runs anywhere Docker runs (Render, Railway, Fly.io, a VM...).
+#   docker build -t data-insights .
+#   docker run -p 8000:8000 --env-file .env -v ie-data:/app/data data-insights
+# Secrets (ANTHROPIC_API_KEY, database passwords...) are passed at run time, never baked into the image.
 FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 \
-    PORT=8000 IE_DATA_DIR=/app/data \
-    AI_BASE_URL=https://ollama.com/v1 AI_MODEL=deepseek-v4.1-flash
+    PORT=8000 IE_DATA_DIR=/app/data
 
 WORKDIR /app
 COPY requirements.txt .

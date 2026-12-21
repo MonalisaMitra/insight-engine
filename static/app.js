@@ -1,4 +1,4 @@
-/* Insight Engine app shell. Depends on render.js (rendering + charts). */
+/* Data Insights powered by Halsa — app shell. Depends on render.js (rendering + charts). */
 const uid = () => (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random().toString(16).slice(2));
 let pinnedTable = "";
 let intents = [];
@@ -50,7 +50,7 @@ const ICONS = {
   mysql: ["My", "#00758f"], postgresql: ["Pg", "#336791"], mssql: ["MS", "#cc2927"], oracle: ["Or", "#c74634"], aws: ["RDS", "#ff9900"],
   sqlite: ["SQ", "#0f80cc"], db: ["DB", "#6b7280"], excel: ["XLS", "#1d6f42"], csv: ["CSV", "#475569"], xml: ["XML", "#2563eb"],
   folder: ["▤", "#d4a017"], pdf: ["PDF", "#d93025"], parquet: ["PQ", "#3b82f6"], sharepoint: ["SP", "#038387"], web: ["URL", "#6b7280"],
-  tableau: ["Tb", "#e97627"], salesforce: ["SF", "#00a1e0"], multi: ["MDB", "#6366f1"],
+  tableau: ["Tb", "#e97627"], salesforce: ["SF", "#00a1e0"], multi: ["MDB", "#13756E"], sap_hana: ["SAP", "#0070f2"], powerbi: ["BI", "#c9a400"],
 };
 function iconHtml(icon, big = false) {
   const t0 = typeof icon === "object" ? icon : null;
@@ -72,7 +72,7 @@ function askProfile(force = false) {
   const u = me() || {};
   if (u.name && !force) return;
   if (!force) $("#modal").dataset.locked = "1";
-  openModal(`<h2>${force ? "Your profile" : "Welcome to Insight Engine"}</h2>
+  openModal(`<h2>${force ? "Your profile" : "Welcome to Data Insights"}</h2>
     <p class="muted">Your name appears as <b>Created by</b> on connections, saved answers and schedules.</p>
     <form class="form" id="profForm">
       <label>Name<input name="name" required value="${esc(u.name || "")}" placeholder="Monalisa"></label>
@@ -113,7 +113,7 @@ document.addEventListener("click", (e) => {
 });
 
 /* ================================================================ views */
-const VIEWS = ["ask", "metrics", "library", "schedules", "connections", "wizard"];
+const VIEWS = ["ask", "agent", "metrics", "library", "schedules", "connections", "wizard"];
 function switchView(v) {
   const nav = v === "wizard" ? "connections" : v;
   $$("#viewNav button").forEach((b) => b.classList.toggle("active", b.dataset.view === nav));
@@ -125,6 +125,7 @@ function switchView(v) {
   if (v === "schedules") loadSchedules();
   if (v === "connections") loadConnections();
   if (v === "ask") { loadSources(); refreshWelcomeChips(); }
+  if (v === "agent" && window.initAgentView) initAgentView();
 }
 $$("#viewNav button").forEach((b) => (b.onclick = () => switchView(b.dataset.view)));
 document.addEventListener("click", (e) => { const g = e.target.closest("[data-goto]"); if (g) { e.preventDefault(); switchView(g.dataset.goto); } });
@@ -257,9 +258,11 @@ function setPinned(name) {
 function renderWelcome() {
   const u = me();
   $("#thread").innerHTML = `<section class="welcome" id="welcome">
-    <h1>${u && u.name ? `Hi ${esc(u.name.split(" ")[0])}, ask` : "Ask"} your data anything.</h1>
-    <p>Ask in plain English across every connection in scope. Each answer comes with Pulse-style insights: what changed, why, and what looks unusual. It is all computed locally by Insight Engine's own model, with no LLM.</p>
-    <div class="chips" id="welcomeChips"></div></section>`;
+    <h1>${u && u.name ? `${esc(u.name.split(" ")[0])}, what` : "What"} do you want to know about the business?</h1>
+    <p>Ask in plain English across every connected source. Every answer is calculated from your data and comes with what changed, why, and what looks unusual${aiInfo.enabled ? ". Switch on <b>Claude</b> for open-ended questions" : ""}.</p>
+    <div class="chips" id="welcomeChips"></div>
+    <div class="welcome-agent"><div><b>Need the big picture?</b><span>The Insights Agent runs forecasting, driver and segmentation models and writes a decision brief.</span></div>
+      <button class="btn primary" type="button" data-goto="agent">Open the agent</button></div></section>`;
   refreshWelcomeChips();
 }
 async function refreshWelcomeChips() {
@@ -295,7 +298,7 @@ async function ask(question, forceIntent = null, replace = null) {
   if (!replace) thread.appendChild(qBubble(question));
   const typing = document.createElement("div");
   typing.className = "typing";
-  typing.textContent = "Analysing";
+  typing.textContent = aiPick === DEEP ? "Claude is running a deep analysis" : aiMode ? "Claude is analysing your data" : "Analysing";
   replace ? replace.el.replaceWith(typing) : thread.appendChild(typing);
   typing.scrollIntoView({ behavior: "smooth", block: "end" });
   try {
@@ -320,7 +323,7 @@ async function ask(question, forceIntent = null, replace = null) {
 }
 $("#composer").onsubmit = (e) => { e.preventDefault(); const q = $("#q").value; $("#q").value = ""; ask(q); };
 
-/* ---------------------------------------------------------------- optional AI layer (Ollama Cloud / Qwen) */
+/* ---------------------------------------------------------------- AI layer (Claude) */
 let aiInfo = { enabled: false };
 let aiMode = false;
 const DEEP = "__deep__";
@@ -338,15 +341,15 @@ function showAiNotice(message) {
     n.className = "ai-notice";
     $("#composer").before(n);
   }
-  const link = /ollama\.com\/plans/.test(message) ? ` <a href="https://ollama.com/plans" target="_blank" rel="noopener">Add credits</a> ·` : "";
-  n.innerHTML = `<span><b>AI is paused.</b> ${esc(message.replace(/\s*Add credits or a plan at https:\/\/ollama\.com\/plans, then try again\.?/, ""))} Answers still work without it.</span>
+  const link = /credit|console\.anthropic/.test(message) ? ` <a href="https://console.anthropic.com" target="_blank" rel="noopener">Anthropic console</a> ·` : "";
+  n.innerHTML = `<span><b>Claude is paused.</b> ${esc(message)} Answers still work without it.</span>
     <span class="ai-notice-actions">${link} <button type="button" class="linklike" data-retry>Retry</button> <button type="button" class="linklike" data-hide aria-label="Dismiss">✕</button></span>`;
   $("[data-hide]", n).onclick = () => n.remove();
   $("[data-retry]", n).onclick = async () => {
-    n.querySelector("span").innerHTML = "<b>Checking the AI account…</b>";
+    n.querySelector("span").innerHTML = "<b>Checking the Claude account…</b>";
     try { aiInfo = { ...aiInfo, ...(await api("/api/ai/status?check=true")) }; } catch {}
-    if (aiInfo.ok) { aiInfo.blocked = false; n.remove(); toast("AI is working again ✨"); }
-    else showAiNotice(aiInfo.error || "The AI account is still unavailable.");
+    if (aiInfo.ok) { aiInfo.blocked = false; n.remove(); toast("Claude is working again."); }
+    else showAiNotice(aiInfo.error || "The Claude account is still unavailable.");
   };
 }
 
@@ -378,9 +381,10 @@ async function initAi() {
   if (aiInfo.blocked && aiInfo.error) showAiNotice(aiInfo.error);
   const paint = () => {
     btn.classList.toggle("on", aiMode);
-    btn.title = aiMode ? `AI chat is on (${aiInfo.model}): open-ended answers, numbers still come from your data. Click to switch off.`
-                       : `Click to chat with AI (${aiInfo.model}). When off, AI still helps with questions the engine doesn't understand.`;
-    $("#q").placeholder = aiMode ? "Ask anything about your data, e.g. what should I focus on this quarter?" : "e.g. why did sales change last month?";
+    btn.title = aiMode ? `Claude chat is on (${aiInfo.model}): open-ended answers, numbers still come from your data. Click to switch off.`
+                       : `Click to chat with Claude (${aiInfo.model}). When off, Claude still helps with questions the engine doesn't understand.`;
+    btn.setAttribute("aria-pressed", aiMode ? "true" : "false");
+    $("#q").placeholder = aiMode ? "Ask Claude anything about your data, e.g. what should I focus on this quarter?" : "Ask about your data, e.g. why did sales change last month?";
   };
   btn.onclick = () => { aiMode = !aiMode; try { localStorage.setItem("ie_ai_mode", aiMode ? "1" : "0"); } catch {} paint(); $("#q").focus(); };
   paint();
@@ -396,10 +400,10 @@ async function initModelPicker(paint) {
     const tag = (m) => [m.tools === false ? "no tools" : "", m.thinking ? "reasoning" : "", m.vision ? "vision" : ""].filter(Boolean).join(", ");
     const usable = models.filter((m) => m.tools !== false);
     sel.innerHTML =
-      `<option value="">Auto · best model per task</option>` +
-      `<option value="${DEEP}">🧠 Deep analysis${tasks.deep ? " · " + esc(tasks.deep) : ""}</option>` +
+      `<option value="">Auto (best model per task)</option>` +
+      `<option value="${DEEP}">Deep analysis${tasks.deep ? " · " + esc(tasks.deep) : ""}</option>` +
       (usable.length ? `<optgroup label="Use one model for everything">${usable.map((m) =>
-        `<option value="${esc(m.id)}">${esc(m.id)}${tag(m) ? " — " + tag(m) : ""}</option>`).join("")}</optgroup>` : "");
+        `<option value="${esc(m.id)}">${esc(m.name || m.id)}</option>`).join("")}</optgroup>` : "");
     if (aiPick && ![...sel.options].some((o) => o.value === aiPick)) aiPick = "";
     sel.value = aiPick;
   };
@@ -426,19 +430,19 @@ function answerCard(res, question, idx, opts = {}) {
   bar.className = "answer-actions";
   const secs = (res.elapsed_ms || 0) / 1000;
   bar.innerHTML = `
-    <div class="elapsed"><span class="muted">Time elapsed:</span> <b>${secs < 10 ? secs.toFixed(1) : Math.round(secs)}s</b></div>
     <div class="act-row">
-      <button class="act" data-act="save" type="button">⊕ Save to library</button>
-      <button class="act" data-act="schedule" type="button">◷ Send on a schedule</button>
-      <div class="dropdown"><button class="act" data-act="download" type="button">⤓ Download</button>
+      <button class="act" data-act="save" type="button">Save to library</button>
+      <button class="act" data-act="schedule" type="button">Send on a schedule</button>
+      <div class="dropdown"><button class="act" data-act="download" type="button">Download ▾</button>
         <div class="menu hidden"><button type="button" data-dl="png">Image (PNG)</button><button type="button" data-dl="pdf">PDF</button>
           <button type="button" data-dl="csv"${res.table ? "" : " disabled"}>Data (CSV)</button><button type="button" data-dl="xlsx"${res.table ? "" : " disabled"}>Data (Excel)</button></div></div>
-      <button class="act" data-act="share" type="button">⇪ Share</button>
+      <button class="act" data-act="share" type="button">Share</button>
       <button class="act icon-only" data-act="up" type="button" title="Good answer">👍</button>
       <button class="act icon-only" data-act="down" type="button" title="Not right">👎</button>
       <span class="spacer"></span>
-      <button class="act icon-only speak" data-act="speak" type="button" title="Read aloud">🔊</button>
-    </div>`;
+      <button class="act icon-only speak" data-act="speak" type="button" title="Read aloud" aria-label="Read aloud">🔊</button>
+    </div>
+    <div class="elapsed">Answered in <b>${secs < 10 ? secs.toFixed(1) : Math.round(secs)}s</b></div>`;
   card.appendChild(bar);
   const it = res.interpretation || {};
   const title = plain(res.headline).slice(0, 120);
@@ -539,7 +543,7 @@ function scheduleDialog(question, table) {
   const days = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
   const u = me() || {};
   openModal(`<h2>Send on a schedule</h2>
-    <p class="muted">Insight Engine re-runs this question on fresh data and sends the answer.</p>
+    <p class="muted">Data Insights re-runs this question on fresh data and sends the answer.</p>
     <form class="form" id="schedForm">
       <label>Title<input name="title" value="${esc(question)}" required></label>
       <div class="row">
@@ -791,7 +795,7 @@ $("#multiContinue").onclick = () => {
 /* ================================================================ wizard */
 const W = {};
 function resetWizard() {
-  Object.assign(W, { step: 1, type: "mysql", tab: "databases", config: {}, credMode: "new", copyFrom: null, uploadId: null, files: [],
+  Object.assign(W, { step: 1, type: "salesforce", tab: "apps", config: {}, credMode: "new", copyFrom: null, uploadId: null, files: [],
     objects: [], selected: new Set(), rules: { synonyms: [], calculated: [], filters: [], directions: [], notes: "" }, columns: {}, columnsKey: null,
     name: "", editId: null, useForChat: true, nameTouched: false });
 }
@@ -804,7 +808,7 @@ async function openWizard(editId = null) {
       selected: new Set(c.objects.map((o) => o.name || o)), rules: { synonyms: [], calculated: [], filters: [], directions: [], notes: "", ...c.rules },
       useForChat: c.use_for_chat });
   }
-  $("#wizTitle").textContent = editId ? `Edit “${W.name}”` : "Data Connection Wizard";
+  $("#wizTitle").textContent = editId ? `Edit “${W.name}”` : "Connect a data source";
   switchView("wizard");
   renderWizard();
 }
@@ -827,18 +831,20 @@ function renderWizard() {
 
 function wizStep1() {
   const body = $("#wizBody");
-  const groups = { databases: "Databases", files: "File Upload", cloud: "Cloud Storage", apps: "Apps & APIs", mcp: "MCP" };
+  const groups = { apps: "Business apps & BI", files: "Files", databases: "Databases" };
+  const visible = sourceTypes.filter((t) => !t.hidden || t.id === W.type);
+  if (!groups[W.tab]) W.tab = "apps";
   const ty = typeById(W.type);
   if (!W.nameTouched) W.name = `${ty.label} — `;
   const q = (W.search || "").toLowerCase();
-  const shown = sourceTypes.filter((t) => (q ? t.label.toLowerCase().includes(q) : t.group === W.tab));
+  const shown = visible.filter((t) => (q ? t.label.toLowerCase().includes(q) : t.group === W.tab || (t.hidden && t.id === W.type)));
   body.innerHTML = `<p class="lead">Pick a source and enter read-only credentials. We test the connection before you move on.</p>
     <div class="wiz-cols">
       <div class="wiz-left">
-        <div class="field-label row-between">Data source <span class="muted small">${sourceTypes.length} connectors</span></div>
-        <div class="search tile-search"><span>⌕</span><input id="srcSearch" placeholder="Search connectors (e.g. Snowflake, S3, Looker)" value="${esc(W.search || "")}"></div>
+        <div class="field-label row-between">Data source <span class="muted small">${visible.filter((t) => !t.hidden).length} connectors</span></div>
+        <div class="search tile-search"><span>⌕</span><input id="srcSearch" placeholder="Search connectors (e.g. Salesforce, Power BI, SAP)" value="${esc(W.search || "")}"></div>
         <div class="tabs">${Object.entries(groups).map(([k, v]) => `<button type="button" data-tab="${k}" class="${!q && W.tab === k ? "active" : ""}">${v}
-          <span class="cnt">${sourceTypes.filter((t) => t.group === k).length}</span></button>`).join("")}</div>
+          <span class="cnt">${visible.filter((t) => t.group === k && !t.hidden).length}</span></button>`).join("")}</div>
         <div class="tile-grid">${shown.map((t) => `
           <button type="button" class="tile ${t.id === W.type ? "active" : ""}" data-type="${t.id}" title="${esc(t.label)}">${iconHtml(t, true)}<span>${esc(t.label)}</span></button>`).join("") || `<div class="empty">No connector matches “${esc(W.search)}”.</div>`}</div>
         <div class="soon">Coming soon…</div>
@@ -849,7 +855,7 @@ function wizStep1() {
   si.oninput = () => { W.search = si.value; const pos = si.selectionStart; wizStep1(); const n = $("#srcSearch"); n.focus(); n.setSelectionRange(pos, pos); };
   $$(".tabs [data-tab]", body).forEach((b) => (b.onclick = () => {
     W.tab = b.dataset.tab; W.search = "";
-    const first = sourceTypes.find((t) => t.group === W.tab);
+    const first = visible.find((t) => t.group === W.tab && !t.hidden);
     if (typeById(W.type).group !== W.tab && first) { W.type = first.id; W.config = {}; W.uploadId = null; W.files = []; W.copyFrom = null; W.credMode = "new"; }
     wizStep1();
   }));
@@ -986,7 +992,7 @@ async function wizStep3(refetch = true) {
   const colSel = (v, list = allCols) => `<select data-f="column"><option value="">Column…</option>${[...new Set([...(v ? [v] : []), ...list])].map((c) => `<option ${v === c ? "selected" : ""}>${esc(c)}</option>`).join("")}</select>`;
   const section = (k, title, sub, rowFn, empty) => `<section class="rule-sec" data-sec="${k}"><div class="rule-head"><div><b>${title}</b><div class="muted small">${sub}</div></div>
       <button type="button" class="btn sm" data-add="${k}">＋ Add</button></div><div class="rule-rows">${(R[k] || []).map((r, i) => `<div class="rule-row" data-i="${i}">${rowFn(r)}<button type="button" class="icon" data-del title="Remove">✕</button></div>`).join("") || `<div class="muted small pad">${empty}</div>`}</div></section>`;
-  body.innerHTML = `<p class="lead">Teach Insight Engine your business context. Every rule is optional, and each one makes answers sharper.</p>
+  body.innerHTML = `<p class="lead">Teach Data Insights your business context. Every rule is optional, and each one makes answers sharper.</p>
     ${section("synonyms", "Business glossary", "The words your team uses → the column they mean (e.g. “turnover” → revenue).",
       (r) => `<input data-f="term" placeholder="Business term" value="${esc(r.term || "")}"><span class="arrow">→</span>${colSel(r.column)}${tblSel(r.table)}`, "No terms yet.")}
     ${section("calculated", "Calculated fields", "New columns from a formula, e.g. margin = revenue - cost. Use `backticks` for names with spaces.",
@@ -1087,7 +1093,7 @@ async function refreshModel() {
   applyChartTheme();
   const { types } = await api("/api/source-types");
   sourceTypes = types;
-  $("#connType").innerHTML = `<option value="">All source types</option>` + types.map((t) => `<option value="${t.id}">${esc(t.label)}</option>`).join("") + `<option value="multi">Multi DB</option>`;
+  $("#connType").innerHTML = `<option value="">All source types</option>` + types.filter((t) => !t.hidden).map((t) => `<option value="${t.id}">${esc(t.label)}</option>`).join("") + `<option value="multi">Combined sources</option>`;
   askProfile();
   refreshModel();
   initAi();

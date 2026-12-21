@@ -39,7 +39,8 @@ def run(type_, cfg, files=None, pick=None):
 
 
 def test_every_screenshot_connector_is_registered():
-    labels = {t["label"] for t in sources.public_types()}
+    """Still registered (saved connections keep working), even though the wizard shows only 10."""
+    labels = {t["label"] for t in sources.public_types(include_hidden=True)}
     wanted = """Alibaba AnalyticDB for MySQL|Alibaba Data Lake Analytics|Amazon Athena|Amazon Aurora for MySQL|Amazon Redshift|Amazon S3|
     Amazon S3 (deprecated)|AtScale by Atscale|Azure Data Lake Storage Gen2|Azure SQL Database|Azure Synapse Analytics|Box|
     ClickHouse JDBC by ClickHouse, Inc.|Cloudera|Databricks|dbt Semantic Layer by dbt Labs|Denodo (deprecated)|Denodo JDBC by Denodo Technologies|
