@@ -61,7 +61,7 @@ function setAiSummary(card, text, model, extra = null) {
   if (!box) { box = document.createElement("div"); box.className = "ai-summary"; $(".headline", card).after(box); }
   box.classList.remove("ai-error");
   if (text === null) {
-    box.innerHTML = `<div class="pa-top">${aiBadge(model)}<span class="muted small">Writing the insight…</span></div>
+    box.innerHTML = `<div class="pa-top">${aiBadge(model)}<span class="muted small pa-wait">Writing the insight… 0s</span></div>
       <div class="skel" style="height:18px;width:70%;margin:6px 0 14px"></div><div class="pa-cards"><div class="skel" style="height:86px"></div><div class="skel" style="height:86px"></div><div class="skel" style="height:86px"></div></div>`;
     return;
   }

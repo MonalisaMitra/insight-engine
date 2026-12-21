@@ -109,9 +109,9 @@ def test_claude_defaults(monkeypatch):
     monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
     assert llm.enabled() and llm.provider() == "Claude (Anthropic)"
     assert llm.task_model("chat") == "claude-sonnet-5-5" and llm.task_model("fast") == "claude-haiku-5-5"
+    assert llm.task_model("agent") == "claude-sonnet-5-5"      # fast enough for the 1-minute budget
+    monkeypatch.setenv("CLAUDE_MODEL_AGENT", "claude-opus-5-5")
     assert llm.task_model("agent") == "claude-opus-5-5"
-    monkeypatch.setenv("CLAUDE_MODEL_AGENT", "claude-sonnet-5-5")
-    assert llm.task_model("agent") == "claude-sonnet-5-5"
     monkeypatch.setenv("AI_ENABLED", "0")
     assert not llm.enabled()
 
@@ -337,3 +337,52 @@ def test_cut_off_json_reply_never_reaches_the_user(client, fake_claude):
     r = client.post("/api/ai/summary", json={"question": "sales trend", "result": res}).json()
     assert r["summary"] == "Sales have more than doubled – to 690.2K." and r["recommendations"] == ["Plan stock ahead of November."]
     assert "{" not in r["summary"]
+
+
+# ------------------------------------------------------------------ time limits
+def test_no_temperature_sent_by_default(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+    sent = {}
+
+    class R:
+        status_code = 200
+        text = ""
+
+        def json(self):
+            return {"content": [{"type": "text", "text": "ok"}], "model": "m"}
+
+    def post(url, headers, json, timeout):
+        sent.update(json)
+        return R()
+    monkeypatch.setattr(llm.httpx, "post", post)
+    llm.chat([{"role": "user", "content": "x"}])
+    assert "temperature" not in sent
+
+
+def test_deadline_stops_slow_claude(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+
+    def slow(url, headers, json, timeout):
+        assert timeout <= 6
+        raise llm.httpx.ReadTimeout("slow")
+    monkeypatch.setattr(llm.httpx, "post", slow)
+    t0 = time.time()
+    with pytest.raises(llm.AIError) as e:
+        llm.chat([{"role": "user", "content": "x"}], deadline=time.time() + 6)
+    assert e.value.status == 408 and time.time() - t0 < 8
+
+
+def test_agent_finishes_within_a_minute_even_if_claude_stalls(client, monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+    monkeypatch.setattr(agent, "BUDGET", 6)
+
+    def stall(messages, **kw):
+        if kw.get("deadline") and kw["deadline"] - time.time() < 4:
+            raise llm.AIError("Claude didn't answer in time.", 408)
+        time.sleep(1)
+        return _msg(uses=[("data_health", {})])
+    monkeypatch.setattr(llm, "chat", stall)
+    t0 = time.time()
+    j = _wait(client, client.post("/api/agent/run", json={}).json()["job_id"])
+    assert j["status"] == "done" and j["result"]["mode"] == "built-in" and "minute" in j["result"]["notice"]
+    assert time.time() - t0 < 40

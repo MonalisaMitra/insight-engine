@@ -156,7 +156,7 @@ def key_drivers(table, target: str | None = None, date_col: str | None = None) -
     tgt = resolve_column(table, target, ("measure", "dimension")) or prof.get("primary_measure")
     if not tgt:
         return {"error": "No numeric measure or outcome column to explain."}
-    df = _sample(table.df.dropna(subset=[tgt]), 6000)   # small hosts (Render free) have a fraction of a CPU
+    df = _sample(table.df.dropna(subset=[tgt]), 3000)   # small hosts (Render free) have a fraction of a CPU
     is_class = tgt in prof.get("dimensions", []) or not pd.api.types.is_numeric_dtype(df[tgt])
     if is_class:
         vc = df[tgt].astype(str).value_counts()
@@ -185,17 +185,17 @@ def key_drivers(table, target: str | None = None, date_col: str | None = None) -
     cat_mask = [False] * len(num_all) + [True] * len(cat)
     if is_class:
         models = {"Logistic regression": make_pipeline(pre_lin, LogisticRegression(max_iter=600, class_weight="balanced")),
-                  "Random forest": make_pipeline(pre_tree, RandomForestClassifier(120, min_samples_leaf=5, n_jobs=-1,
+                  "Random forest": make_pipeline(pre_tree, RandomForestClassifier(60, max_depth=12, min_samples_leaf=5, n_jobs=-1,
                                                                                     class_weight="balanced", random_state=RNG)),
                   "Gradient boosting": make_pipeline(pre_tree, HistGradientBoostingClassifier(
-                      max_iter=150, learning_rate=0.1, categorical_features=cat_mask or None, class_weight="balanced",
+                      max_iter=90, learning_rate=0.12, categorical_features=cat_mask or None, class_weight="balanced",
                       random_state=RNG))}
         cv, scoring, metric = StratifiedKFold(3, shuffle=True, random_state=RNG), "balanced_accuracy", "balanced accuracy"
     else:
         models = {"Linear (ridge)": make_pipeline(pre_lin, RidgeCV(alphas=np.logspace(-2, 3, 12))),
-                  "Random forest": make_pipeline(pre_tree, RandomForestRegressor(120, min_samples_leaf=5, n_jobs=-1, random_state=RNG)),
+                  "Random forest": make_pipeline(pre_tree, RandomForestRegressor(60, max_depth=12, min_samples_leaf=5, n_jobs=-1, random_state=RNG)),
                   "Gradient boosting": make_pipeline(pre_tree, HistGradientBoostingRegressor(
-                      max_iter=150, learning_rate=0.1, categorical_features=cat_mask or None, random_state=RNG))}
+                      max_iter=90, learning_rate=0.12, categorical_features=cat_mask or None, random_state=RNG))}
         cv, scoring, metric = KFold(3, shuffle=True, random_state=RNG), "r2", "R²"
     board = []
     with warnings.catch_warnings():
@@ -216,7 +216,8 @@ def key_drivers(table, target: str | None = None, date_col: str | None = None) -
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         m.fit(Xtr, ytr)
-        pi = permutation_importance(m, Xte, yte, n_repeats=3, random_state=RNG, scoring=scoring, n_jobs=1)
+        Xp, yp = (Xte.iloc[:600], yte.iloc[:600])
+        pi = permutation_importance(m, Xp, yp, n_repeats=2, random_state=RNG, scoring=scoring, n_jobs=1)
     imp = pd.Series(np.clip(pi.importances_mean, 0, None), index=X.columns)
     total = imp.sum()
     imp = (imp / total * 100 if total > 0 else imp).sort_values(ascending=False)
@@ -456,7 +457,7 @@ def forecast_metric(table, measure: str | None = None, date_col: str | None = No
         return {"error": f"Only {len(s)} periods of history — need at least 8 to forecast."}
     s_clean = clean_grain_series(d, date, meas, agg, gr, s).series
     periods = int(max(1, min(periods, 24)))
-    fr = forecast(s_clean.values, periods, gr, nonneg=bool((s >= 0).all()))
+    fr = forecast(s_clean.values, periods, gr, nonneg=bool((s >= 0).all()), max_backtests=6)
     step = pd.tseries.frequencies.to_offset(GRAIN_RULE[gr])
     future = [s.index[-1] + step * (i + 1) for i in range(periods)]
     last_n = s.values[-periods:]

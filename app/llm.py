@@ -17,8 +17,8 @@ Environment variables
   CLAUDE_MODEL             chat model                        default claude-sonnet-5-5
   CLAUDE_MODEL_FAST        routing unclear questions          default claude-haiku-5-5
   CLAUDE_MODEL_INSIGHT     business-insight panel             default claude-sonnet-5-5
-  CLAUDE_MODEL_DEEP        deep analysis                      default claude-opus-5-5
-  CLAUDE_MODEL_AGENT       Insights Agent                     default claude-opus-5-5
+  CLAUDE_MODEL_DEEP        deep analysis                      default claude-sonnet-5-5
+  CLAUDE_MODEL_AGENT       Insights Agent                     default claude-sonnet-5-5
   CLAUDE_MODEL_FALLBACKS   tried in order if a model is unavailable   default claude-sonnet-5-5,claude-haiku-5-5
   AI_ENABLED               set to 0 to switch AI off without removing the key
 """
@@ -43,7 +43,7 @@ log = logging.getLogger("insight-engine.ai")
 API_URL = "https://api.anthropic.com"
 API_VERSION = "2023-06-01"
 DEFAULTS = {"chat": "claude-sonnet-5-5", "fast": "claude-haiku-5-5", "insight": "claude-sonnet-5-5",
-            "deep": "claude-opus-5-5", "agent": "claude-opus-5-5"}
+            "deep": "claude-sonnet-5-5", "agent": "claude-sonnet-5-5"}   # Sonnet: strong and fast enough for a 1-minute budget
 DEFAULT_FALLBACKS = "claude-sonnet-5-5,claude-haiku-5-5"
 TASKS = ("fast", "insight", "chat", "deep", "agent")
 ENV_FOR = {"chat": "CLAUDE_MODEL", "fast": "CLAUDE_MODEL_FAST", "insight": "CLAUDE_MODEL_INSIGHT",
@@ -161,7 +161,7 @@ def _headers() -> dict:
 
 
 def _call(model: str, system: str, messages: list[dict], tools, max_tokens: int, temperature: float | None,
-          timeout: float, tool_choice: dict | None = None) -> dict:
+          timeout: float, tool_choice: dict | None = None, deadline: float | None = None) -> dict:
     """One model, with retries for transient errors."""
     body: dict = {"model": model, "max_tokens": max_tokens, "messages": messages}
     if system:
@@ -174,24 +174,36 @@ def _call(model: str, system: str, messages: list[dict], tools, max_tokens: int,
         body["temperature"] = temperature
     last = None
     for attempt in range(3):
+        if deadline is not None:
+            left = deadline - time.time()
+            if left < 3:
+                break
+            timeout = min(timeout, left)
         try:
             r = httpx.post(f"{base_url()}/messages", headers=_headers(), json=body, timeout=timeout)
+        except httpx.TimeoutException:
+            last = AIError(f"Claude ('{model}') didn't answer within {int(timeout)}s.", 408, model)
+            if deadline is not None:
+                break
+            continue
         except httpx.HTTPError as e:
             last = AIError(f"Couldn't reach Claude with '{model}': {e}", None, model)
-            time.sleep(1.5 * (attempt + 1))
+            time.sleep(1.0)
             continue
         if r.status_code == 200:
             return _parse(r.json(), model)
         msg, status = _explain(r.status_code, r.text, model)
         last = AIError(msg, status, model)
+        if r.status_code == 400:
+            log.warning("Claude %s rejected the request (400): %s", model, r.text[:400])
         if status == 400 and temperature is not None and "temperature" in r.text.lower():
             body.pop("temperature", None)   # some models fix the sampling settings
             temperature = None
             continue
         if status not in (500, 502, 503, 504, 529):
             break
-        time.sleep(2 * (attempt + 1))
-    raise last
+        time.sleep(1.5)
+    raise last or AIError("Claude didn't answer in time.", 408, model)
 
 
 def _parse(data: dict, model: str) -> dict:
@@ -203,8 +215,8 @@ def _parse(data: dict, model: str) -> dict:
 
 
 def chat(messages: list[dict], *, system: str = "", task: str = "chat", model: str | None = None,
-         tools: list | None = None, temperature: float | None = 0.2, max_tokens: int = 1200,
-         timeout: float = 90, tool_choice: dict | None = None) -> dict:
+         tools: list | None = None, temperature: float | None = None, max_tokens: int = 1200,
+         timeout: float = 90, tool_choice: dict | None = None, deadline: float | None = None) -> dict:
     """Ask the best model for `task`; if it is missing or failing, try the next one.
     Returns {"text", "tool_uses", "content", "stop_reason", "_model"}."""
     if not enabled():
@@ -213,9 +225,15 @@ def chat(messages: list[dict], *, system: str = "", task: str = "chat", model: s
         raise AIError(STATUS["error"] or "The Claude account is unavailable.", STATUS["blocked_status"])
     tried, last = [], None
     for m in candidates(task, model):
+        if deadline is not None:
+            left = deadline - time.time()
+            if left < 4:
+                last = last or AIError("Claude took too long; showing the built-in result instead.", 408, m)
+                break
+            timeout = min(timeout, left)
         try:
-            msg = _call(m, system, messages, tools, max_tokens, temperature, timeout, tool_choice) if tool_choice \
-                else _call(m, system, messages, tools, max_tokens, temperature, timeout)
+            msg = _call(m, system, messages, tools, max_tokens, temperature, timeout, tool_choice, deadline) \
+                if (tool_choice or deadline) else _call(m, system, messages, tools, max_tokens, temperature, timeout)
         except AIError as e:
             tried.append(m)
             last = e
@@ -406,8 +424,8 @@ def _salvage(text: str) -> dict:
 def business_insight(question: str, res: dict, model: str | None = None) -> dict:
     facts = answer_facts(res)
     msg = chat([{"role": "user", "content": f"Question: {question}\n\nFacts (JSON):\n{json.dumps(facts, default=str)[:9000]}"}],
-               system=SUMMARY_SYSTEM, task="insight", model=model, temperature=0.2, max_tokens=1600,
-               tools=[INSIGHT_TOOL], tool_choice={"type": "tool", "name": "submit_insight"})
+               system=SUMMARY_SYSTEM, task="insight", model=model, max_tokens=1400, timeout=40,
+               tools=[INSIGHT_TOOL], tool_choice={"type": "tool", "name": "submit_insight"}, deadline=time.time() + 45)
     use = next((u for u in msg["tool_uses"] if u["name"] == "submit_insight"), None)
     data = _normalise_insight(use["input"] if use else _salvage(msg["text"]))
     if not data["summary"]:
@@ -436,7 +454,7 @@ def route(question: str, catalog, history: list | None = None) -> dict:
     ctx = schema_context(catalog, max_values=5)
     content = (f"Tables:\n{ctx}\n\n" + (f"Previous question: {history[-1]}\n" if history else "") + f"Question: {question}")
     out = parse_json(chat([{"role": "user", "content": content}], system=ROUTER_SYSTEM, task="fast",
-                          temperature=0, max_tokens=150)["text"])
+                          max_tokens=150, timeout=15, deadline=time.time() + 20)["text"])
     if out.get("action") == "analysis" and str(out.get("question") or "").strip():
         return {"action": "analysis", "question": str(out["question"]).strip()[:300]}
     return {"action": "chat"}
@@ -471,7 +489,7 @@ TOOLS = [RUN_ANALYSIS_TOOL]
 
 
 def ai_chat(question: str, catalog, run_tool, history: list | None = None, max_calls: int | None = None,
-            model: str | None = None, deep: bool = False) -> dict:
+            model: str | None = None, deep: bool = False, budget: float = 55) -> dict:
     """Returns {"answer": markdown, "analyses": [(question, result_dict), ...], "model": name}."""
     task = "deep" if deep else "chat"
     max_calls = max_calls or (6 if deep else 4)
@@ -481,9 +499,12 @@ def ai_chat(question: str, catalog, run_tool, history: list | None = None, max_c
         msgs += [{"role": "user", "content": h}, {"role": "assistant", "content": "Noted."}]
     msgs.append({"role": "user", "content": question})
     analyses, used = [], None
+    deadline = time.time() + budget
     for _ in range(max_calls + 1):
-        m = chat(msgs, system=system, task=task, model=used or model, tools=TOOLS if len(analyses) < max_calls else None,
-                 max_tokens=1800 if deep else 1000, timeout=150 if deep else 90)
+        late = deadline - time.time() < 15        # keep time for the final answer
+        m = chat(msgs, system=system, task=task, model=used or model,
+                 tools=TOOLS if len(analyses) < max_calls and not late else None,
+                 max_tokens=1600 if deep else 1000, timeout=45, deadline=deadline)
         used = m["_model"]
         if not m["tool_uses"]:
             return {"answer": m["text"], "analyses": analyses, "model": used}

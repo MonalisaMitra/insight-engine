@@ -382,9 +382,14 @@ async function addAiSummary(res, question, card, chat, idx) {
   if (!aiInfo.enabled || aiInfo.blocked || res.ai_answer || res.ai_summary || !res.headline || !res.interpretation) return;
   if (SKIP_SUMMARY.includes(res.interpretation.intent)) return;
   setAiSummary(card, null, aiInfo.model);
+  const t0 = Date.now();
+  const tick = setInterval(() => { const el = $(".ai-summary .pa-wait", card); if (el) el.textContent = `Writing the insight… ${Math.round((Date.now() - t0) / 1000)}s`; }, 1000);
   try {
-    const r = await post("/api/ai/summary", { question, result: slim(res), ai_model: pickedModel() });
+    const r = await Promise.race([
+      post("/api/ai/summary", { question, result: slim(res), ai_model: pickedModel() }),
+      new Promise((_, no) => setTimeout(() => no(new Error("Claude took more than a minute, so the insight was skipped. The analysis above is complete.")), 60000))]);
     const extra = { insights: r.insights || [], recommendations: r.recommendations || [], risks: r.risks || [], next_questions: r.next_questions || [] };
+    clearInterval(tick);
     res.ai_summary = r.summary; res.ai_summary_model = r.model; res.ai_insight = extra;
     setAiSummary(card, r.summary, r.model, extra);
     if (chat && chat.messages[idx]) {
@@ -392,6 +397,7 @@ async function addAiSummary(res, question, card, chat, idx) {
       saveChats();
     }
   } catch (e) {
+    clearInterval(tick);
     if (e.status === 503) { $(".ai-summary", card)?.remove(); showAiNotice(e.message); }   // account problem: one notice
     else setAiError(card, e.message);
     console.warn("AI summary:", e.message);

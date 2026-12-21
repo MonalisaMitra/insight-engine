@@ -28,7 +28,7 @@ from .common import fmt, period_label, time_series
 RNG = 42
 _CACHE: dict = {}
 _LOCK = threading.Lock()
-TTL = 900
+TTL = 6 * 3600          # keys include the DataFrame identity, so reloaded data never hits an old entry
 PROFIT = re.compile(r"profit|margin|contribution|ebit|net", re.I)
 DISCOUNT = re.compile(r"discount|rebate|markdown", re.I)
 
@@ -49,7 +49,17 @@ def cached(key: tuple, fn):
 
 
 def tkey(table) -> tuple:
-    return (table.name, len(table.df), table.df.shape[1])
+    return (table.name, len(table.df), table.df.shape[1], id(table.df))
+
+
+def cached_call(name: str, table, fn, **args):
+    """Shared cache for the Predict page, the agent and the start-up warm-up."""
+    key = (name,) + tkey(table) + tuple(sorted((k, v) for k, v in args.items() if v not in (None, "")))
+    return cached(key, fn)
+
+
+def catalog_key(catalog) -> tuple:
+    return tuple(sorted(tkey(t) for t in catalog.tables.values()))
 
 
 def main_table(catalog):
@@ -155,7 +165,7 @@ def customer_outlook(table, entity: str | None = None, measure: str | None = Non
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         # expected spend in the next window: a model competes with simple run-rate baselines on the backtest
-        reg = {"Gradient boosting": HistGradientBoostingRegressor(max_iter=200, learning_rate=0.06, random_state=RNG),
+        reg = {"Gradient boosting": HistGradientBoostingRegressor(max_iter=100, learning_rate=0.1, random_state=RNG),
                "Linear (ridge)": make_pipeline(StandardScaler(), RidgeCV(alphas=np.logspace(-2, 3, 12)))}
         cv = KFold(3, shuffle=True, random_state=RNG)
         yv = np.log1p(y_value.clip(lower=0))
@@ -188,7 +198,7 @@ def customer_outlook(table, entity: str | None = None, measure: str | None = Non
         out["quiet_rate_history_pct"] = round(rate * 100, 1)
         p_quiet = None
         if 0.03 <= rate <= 0.97 and y_quiet.sum() >= 8 and (1 - y_quiet).sum() >= 8:
-            clf = {"Gradient boosting": HistGradientBoostingClassifier(max_iter=200, learning_rate=0.06, random_state=RNG,
+            clf = {"Gradient boosting": HistGradientBoostingClassifier(max_iter=100, learning_rate=0.1, random_state=RNG,
                                                                        class_weight="balanced"),
                    "Logistic regression": make_pipeline(StandardScaler(), LogisticRegression(max_iter=800, class_weight="balanced"))}
             scv = StratifiedKFold(3, shuffle=True, random_state=RNG)
@@ -263,19 +273,20 @@ _WHATIF_MODELS: dict = {}
 
 def _whatif_model(table, target: str):
     from sklearn.ensemble import HistGradientBoostingRegressor
-    from sklearn.model_selection import cross_val_score, KFold
     key = tkey(table) + (target,)
     if key in _WHATIF_MODELS:
         return _WHATIF_MODELS[key]
-    df = ml._sample(table.df.dropna(subset=[target]), 8000)
+    df = ml._sample(table.df.dropna(subset=[target]), 4000)
     num, cat = ml._features(table, target, df, max_card=40)
     X = ml._design(df, num, cat, None)
     for c in cat:
         X[c] = X[c].astype("category")
-    m = HistGradientBoostingRegressor(max_iter=200, learning_rate=0.08, categorical_features="from_dtype", random_state=RNG)
+    m = HistGradientBoostingRegressor(max_iter=120, learning_rate=0.1, categorical_features="from_dtype", random_state=RNG)
+    from sklearn.model_selection import train_test_split
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        r2 = float(np.mean(cross_val_score(m, X, df[target], cv=KFold(3, shuffle=True, random_state=RNG), scoring="r2")))
+        Xa, Xb, ya, yb = train_test_split(X, df[target], test_size=0.25, random_state=RNG)
+        r2 = float(m.fit(Xa, ya).score(Xb, yb))      # held-out R²
         m.fit(X, df[target])
     val = (m, X, num, r2, len(table.df) / len(df))
     _WHATIF_MODELS[key] = val

@@ -94,6 +94,27 @@ def startup():
     scheduler.start(run_question)
     if llm.enabled():
         threading.Thread(target=llm.ping, daemon=True).start()
+    threading.Thread(target=warm_up, daemon=True).start()
+
+
+def warm_up():
+    """Pre-compute the heavy models once the data has loaded, so the agent and Predict page answer in seconds."""
+    for _ in range(120):
+        sc = connmgr.scoped()
+        if sc.tables and not any(s.get("state") in ("loading", "queued") for s in connmgr.STATUS.values()):
+            break
+        time.sleep(5)
+    else:
+        return
+    t0 = time.time()
+    try:
+        predict.cached(("fc", 3) + predict.catalog_key(sc), lambda: predict.metric_forecasts(sc, 3))
+        t = predict.main_table(sc)
+        if t is not None:
+            agent.warm(sc, t)
+        log.info("warm-up done in %.1fs", time.time() - t0)
+    except Exception:  # noqa: BLE001
+        log.warning("warm-up failed: %s", traceback.format_exc())
 
 
 def _asset_version() -> str:
@@ -586,26 +607,26 @@ def predict_tables():
 @app.get("/api/predict/forecasts")
 def predict_forecasts(periods: int = 3):
     sc = connmgr.scoped()
-    key = ("fc", periods) + tuple(sorted(predict.tkey(t) for t in sc.tables.values()))
+    key = ("fc", periods) + predict.catalog_key(sc)
     return {"forecasts": _safe(lambda: predict.cached(key, lambda: predict.metric_forecasts(sc, max(1, min(periods, 12)))))}
 
 
 @app.get("/api/predict/customers")
 def predict_customers(table: str | None = None):
     _, t = _ptable(table)
-    return _safe(lambda: predict.cached(("cust",) + predict.tkey(t), lambda: predict.customer_outlook(t)))
+    return _safe(lambda: predict.cached_call("predict_customers", t, lambda: predict.customer_outlook(t)))
 
 
 @app.get("/api/predict/growth")
 def predict_growth(table: str | None = None):
     _, t = _ptable(table)
-    return _safe(lambda: predict.cached(("growth",) + predict.tkey(t), lambda: predict.growth_breakdown(t)))
+    return _safe(lambda: predict.cached_call("growth_breakdown", t, lambda: predict.growth_breakdown(t)))
 
 
 @app.get("/api/predict/leaks")
 def predict_leaks(table: str | None = None):
     _, t = _ptable(table)
-    return _safe(lambda: predict.cached(("leaks",) + predict.tkey(t), lambda: predict.profit_leaks(t)))
+    return _safe(lambda: predict.cached_call("profit_leaks", t, lambda: predict.profit_leaks(t)))
 
 
 @app.get("/api/predict/whatif")

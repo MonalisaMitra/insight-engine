@@ -24,7 +24,8 @@ from . import llm
 from .analytics import ml, predict
 
 log = logging.getLogger("insight-engine.agent")
-MAX_STEPS = 12
+MAX_STEPS = 10
+BUDGET = 55            # seconds for the whole investigation; the brief always arrives within a minute
 JOBS: dict[str, dict] = {}
 _LOCK = threading.Lock()
 
@@ -128,6 +129,10 @@ How to work
    (e.g. the region or product behind a driver). Stop when you have enough: at most {max_steps} tool calls.
 4. Call submit_brief once with the brief.
 
+Work fast — the whole investigation has under a minute. Request several tools in the SAME turn (they run in
+parallel): turn 1 list_data + data_health + forecast + key_drivers + profit_leaks; turn 2 the predictions and
+breakdowns you still need; turn 3 submit_brief. Never more than 4 turns.
+
 Rules
 - Every number in the brief must come from a tool result, copied exactly. Never invent, estimate or recompute figures.
 - Prefer findings that change a decision: where money is made or lost, what is growing or shrinking, which customers matter, what is unusual, what the next periods look like.
@@ -187,7 +192,17 @@ class Toolbox:
         self.analyses: list[dict] = []
 
     def call(self, name: str, args: dict) -> dict:
-        args = args or {}
+        args = dict(args or {})
+        if name not in ("list_data", "run_analysis"):
+            t = _pick_table(self.catalog, args.get("table"))
+            if t is not None:
+                norm = _norm_args(name, t, args)
+                r = predict.cached_call(name, t, lambda: self._run(name, t, norm), **norm)
+                self._collect(name, t, r)
+                return r
+        return self._run_simple(name, args)
+
+    def _run_simple(self, name: str, args: dict) -> dict:
         if name == "list_data":
             return {"tables": [t.summary() for t in self.catalog.tables.values()][:15],
                     "description": llm.schema_context(self.catalog)}
@@ -200,9 +215,9 @@ class Toolbox:
             if res.get("charts"):
                 self.charts.append({**res["charts"][0], "source": q})
             return llm.answer_facts(res)
-        t = _pick_table(self.catalog, args.get("table"))
-        if t is None:
-            return {"error": "No data in scope."}
+        return {"error": "No data in scope."}
+
+    def _run(self, name: str, t, args: dict) -> dict:
         fn = {"data_health": lambda: ml.data_health(t),
               "forecast": lambda: ml.forecast_metric(t, args.get("measure"), periods=int(args.get("periods") or 6), grain=args.get("grain")),
               "key_drivers": lambda: ml.key_drivers(t, args.get("target")),
@@ -214,7 +229,9 @@ class Toolbox:
               "profit_leaks": lambda: predict.profit_leaks(t)}.get(name)
         if not fn:
             return {"error": f"Unknown tool {name}"}
-        r = fn()
+        return fn()
+
+    def _collect(self, name: str, t, r: dict):
         if r.get("charts"):
             self.charts.extend({**c, "source": name} for c in r["charts"][:1])
         m = r.get("model")
@@ -222,7 +239,42 @@ class Toolbox:
             self.models.append({"purpose": STEP_LABEL[name].split(" with ")[0].replace("Training ", "").capitalize(),
                                 "target": r.get("target") or r.get("measure") or r.get("entity"), "table": t.name, **{
                                     k: m.get(k) for k in ("name", "metric", "score", "quality")}})
-        return r
+
+
+def _norm_args(name: str, t, args: dict) -> dict:
+    """Same question, same cache entry: fill defaults and resolve column names."""
+    prof = t.profile or {}
+    a = {k: v for k, v in args.items() if k != "table" and v not in (None, "")}
+    if name in ("forecast", "detect_anomalies"):
+        a["measure"] = ml.resolve_column(t, a.get("measure"), ("measure",)) or prof.get("primary_measure")
+    if name == "forecast":
+        a["periods"] = int(a.get("periods") or 6)
+    if name == "key_drivers":
+        a["target"] = ml.resolve_column(t, a.get("target"), ("measure", "dimension")) or a.get("target")
+    if name == "what_if":
+        a["change"] = float(a.get("change") or 0)
+    return a
+
+
+def warm(catalog, t):
+    """Run the default investigation once at start-up so later runs read from the cache."""
+    prof = t.profile or {}
+    box = Toolbox(catalog, lambda q: {})
+    target = next((m for m in prof.get("measures", []) if re.search(r"profit|margin", m, re.I)), prof.get("primary_measure"))
+    plan = [("data_health", {}), ("forecast", {}), ("profit_leaks", {}), ("growth_breakdown", {}),
+            ("predict_customers", {}), ("segment", {}), ("detect_anomalies", {})]
+    if target:
+        plan.insert(2, ("key_drivers", {"target": target}))
+    for name, args in plan:
+        try:
+            box.call(name, {"table": t.name, **args})
+        except Exception:  # noqa: BLE001
+            log.info("warm-up %s failed: %s", name, traceback.format_exc()[-300:])
+    if target:
+        try:
+            predict._whatif_model(t, target)
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def _summary_of(result: dict) -> str:
@@ -272,7 +324,8 @@ def _run(jid: str, catalog, run_question, question: str, model: str | None):
                 brief = _claude_loop(job, box, question, model)
             except llm.AIError as e:
                 log.warning("agent: Claude unavailable, using the built-in brief: %s", e)
-                job["notice"] = f"Claude was unavailable ({e}); this brief was assembled by the built-in models."
+                job["notice"] = ("Claude needed more than a minute, so this brief was assembled by the built-in models."
+                                 if e.status == 408 else f"Claude was unavailable ({e}); this brief was assembled by the built-in models.")
         if brief is None:
             brief = _auto_brief(job, box, question)
         brief["models"] = box.models
@@ -306,10 +359,13 @@ def _claude_loop(job: dict, box: Toolbox, question: str, model: str | None) -> d
     msgs = [{"role": "user", "content": f"Goal: {goal}\n\nData in scope (summary):\n{llm.schema_context(box.catalog, max_values=5)}"}]
     used, calls = None, 0
     system = SYSTEM.replace("{max_steps}", str(MAX_STEPS))
+    deadline = job["started"] + BUDGET
     for _ in range(MAX_STEPS + 3):
-        tools = TOOLS + [BRIEF_TOOL] if calls < MAX_STEPS else [BRIEF_TOOL]
-        m = llm.chat(msgs, system=system, task="agent", model=used or model, tools=tools, temperature=None,
-                     max_tokens=4000, timeout=180)
+        finish = calls >= MAX_STEPS or deadline - time.time() < 22      # leave time to write the brief
+        tools = [BRIEF_TOOL] if finish else TOOLS + [BRIEF_TOOL]
+        m = llm.chat(msgs, system=system, task="agent", model=used or model, tools=tools, max_tokens=3000,
+                     timeout=45, deadline=deadline,
+                     tool_choice={"type": "tool", "name": "submit_brief"} if finish else None)
         used = m["_model"]
         job["model"] = used
         if not m["tool_uses"]:
@@ -318,24 +374,31 @@ def _claude_loop(job: dict, box: Toolbox, question: str, model: str | None) -> d
             calls = MAX_STEPS
             continue
         msgs.append({"role": "assistant", "content": m["content"]})
-        results = []
-        for tu in m["tool_uses"]:
-            if tu["name"] == "submit_brief":
-                _step(job, "submit_brief", {}, "done", "Brief ready")
-                brief = dict(tu["input"])
-                brief["model"] = used
-                brief["mode"] = "claude"
-                return brief
-            calls += 1
-            st = _step(job, tu["name"], tu["input"])
+        brief_use = next((tu for tu in m["tool_uses"] if tu["name"] == "submit_brief"), None)
+        if brief_use:
+            _step(job, "submit_brief", {}, "done", "Brief ready")
+            brief = dict(brief_use["input"])
+            brief["model"] = used
+            brief["mode"] = "claude"
+            return brief
+        uses = m["tool_uses"]
+        calls += len(uses)
+        steps = [_step(job, tu["name"], tu["input"]) for tu in uses]
+
+        def run_one(tu):
             try:
-                r = box.call(tu["name"], tu["input"])
+                return box.call(tu["name"], tu["input"])
             except Exception as e:  # noqa: BLE001
                 log.warning("agent tool %s failed: %s", tu["name"], traceback.format_exc())
-                r = {"error": f"{type(e).__name__}: {e}"[:300]}
+                return {"error": f"{type(e).__name__}: {e}"[:300]}
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=min(4, len(uses))) as ex:
+            outs = list(ex.map(run_one, uses))
+        results = []
+        for tu, st, r in zip(uses, steps, outs):
             st.update(state="error" if r.get("error") else "done", summary=_summary_of(r))
             results.append({"type": "tool_result", "tool_use_id": tu["id"],
-                            "content": json.dumps(ml_clean(_strip_for_model(r)), default=str)[:12000]})
+                            "content": json.dumps(ml_clean(_strip_for_model(r)), default=str)[:9000]})
         msgs.append({"role": "user", "content": results})
     raise llm.AIError("The agent did not finish its brief.")
 

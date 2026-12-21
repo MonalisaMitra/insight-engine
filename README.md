@@ -78,8 +78,8 @@ Set `ANTHROPIC_API_KEY` (from console.anthropic.com → API keys) in your host's
 | Routing unclear questions | `CLAUDE_MODEL_FAST` | `claude-haiku-5-5` |
 | Business-insight panel | `CLAUDE_MODEL_INSIGHT` | `claude-sonnet-5-5` |
 | Claude chat (tool use) | `CLAUDE_MODEL` | `claude-sonnet-5-5` |
-| Deep analysis | `CLAUDE_MODEL_DEEP` | `claude-opus-5-5` |
-| Insights Agent | `CLAUDE_MODEL_AGENT` | `claude-opus-5-5` |
+| Deep analysis | `CLAUDE_MODEL_DEEP` | `claude-sonnet-5-5` |
+| Insights Agent | `CLAUDE_MODEL_AGENT` | `claude-sonnet-5-5` (finishes within a minute) |
 | Backups if a model is unavailable | `CLAUDE_MODEL_FALLBACKS` | `claude-sonnet-5-5,claude-haiku-5-5` |
 
 If the account can't be used (bad key, no credit, rate limit) the app pauses Claude for 10 minutes (1 minute for rate limits), shows one *Claude is paused* notice with **Retry**, and keeps answering without it. `GET /api/ai/status?check=true` tests the key.
