@@ -21,10 +21,10 @@ import traceback
 import uuid
 
 from . import llm
-from .analytics import ml
+from .analytics import ml, predict
 
 log = logging.getLogger("insight-engine.agent")
-MAX_STEPS = 10
+MAX_STEPS = 12
 JOBS: dict[str, dict] = {}
 _LOCK = threading.Lock()
 
@@ -62,6 +62,26 @@ TOOLS = [
                                                 "unusual records (Isolation Forest).",
      "input_schema": {"type": "object", "properties": {
          "table": _table_arg(), "measure": {"type": "string", "description": "Measure to check (default: main measure)."}}}},
+    {"name": "predict_customers", "description": "Predict, per customer/account, spend in the next 90 days and the chance "
+                                                 "of going quiet (models learned from what happened after a past cut-off). "
+                                                 "Returns expected revenue from existing customers, value at risk and who to contact first.",
+     "input_schema": {"type": "object", "properties": {
+         "table": _table_arg(), "entity": {"type": "string", "description": "Customer/account column (default: automatic)."},
+         "measure": {"type": "string", "description": "Amount column (default: main measure)."}}}},
+    {"name": "what_if", "description": "Simulate a scenario on a trained gradient-boosting model, e.g. lever 'discount' "
+                                       "change -5 (percent-like columns move by points) and see the predicted effect on the target.",
+     "input_schema": {"type": "object", "properties": {
+         "table": _table_arg(), "target": {"type": "string", "description": "Outcome measure (default: profit)."},
+         "lever": {"type": "string"}, "change": {"type": "number", "description": "Change in % (or points for rates)."}},
+         "required": ["lever", "change"]}},
+    {"name": "growth_breakdown", "description": "Explain the latest month's change of a measure vs the previous month and the "
+                                                "same month last year: more/fewer orders vs bigger/smaller orders, and which "
+                                                "category moved most.",
+     "input_schema": {"type": "object", "properties": {"table": _table_arg(), "measure": {"type": "string"},
+                                                       "dimension": {"type": "string"}}}},
+    {"name": "profit_leaks", "description": "Find segments (1- and 2-way combinations of categories) that lose money, and "
+                                            "profit by discount band.",
+     "input_schema": {"type": "object", "properties": {"table": _table_arg()}}},
     {"name": "run_analysis", "description": "Ask the analytics engine one concrete question and get exact results, e.g. "
                                             "'profit by region', 'top 5 customers by sales in 2025', 'compare sales 2024 vs 2025', "
                                             "'why did sales drop last month'.",
@@ -102,7 +122,9 @@ How to work
 2. Check data_health on that table so you know whether to trust it.
 3. Use the ML tools where they fit the data: forecast for any measure over time; key_drivers for profit, revenue, margin or
    an outcome category (won/lost, churned, converted); segment when there are customers, accounts or products;
-   detect_anomalies for anything time-based. Use run_analysis for concrete breakdowns that sharpen a finding
+   detect_anomalies for anything time-based; predict_customers when there are customers/accounts with dates and amounts;
+   profit_leaks when there is a profit or margin column; growth_breakdown to explain the latest change; what_if to
+   size the decision you recommend (e.g. the effect of cutting the biggest negative driver). Use run_analysis for concrete breakdowns that sharpen a finding
    (e.g. the region or product behind a driver). Stop when you have enough: at most {max_steps} tool calls.
 4. Call submit_brief once with the brief.
 
@@ -132,6 +154,8 @@ STEP_LABEL = {
     "forecast": "Forecasting with a backtested model tournament", "key_drivers": "Training driver models",
     "segment": "Segmenting with K-Means clustering", "detect_anomalies": "Scanning for anomalies",
     "run_analysis": "Running analysis", "submit_brief": "Writing the decision brief",
+    "predict_customers": "Predicting customer spend and churn risk", "what_if": "Simulating a scenario",
+    "growth_breakdown": "Breaking down growth", "profit_leaks": "Scanning for profit leaks",
 }
 
 
@@ -143,6 +167,8 @@ def _label(name: str, args: dict) -> str:
         return f"{base} for {args['target']}"
     if name in ("forecast", "detect_anomalies") and args.get("measure"):
         return f"{base} · {args['measure']}"
+    if name == "what_if" and args.get("lever"):
+        return f"{base}: {args['lever']} {float(args.get('change') or 0):+g}"
     if name == "segment" and args.get("entity"):
         return f"{base} · {args['entity']}"
     return base
@@ -181,14 +207,18 @@ class Toolbox:
               "forecast": lambda: ml.forecast_metric(t, args.get("measure"), periods=int(args.get("periods") or 6), grain=args.get("grain")),
               "key_drivers": lambda: ml.key_drivers(t, args.get("target")),
               "segment": lambda: ml.segments(t, args.get("entity"), args.get("measure")),
-              "detect_anomalies": lambda: ml.anomalies(t, args.get("measure"))}.get(name)
+              "detect_anomalies": lambda: ml.anomalies(t, args.get("measure")),
+              "predict_customers": lambda: predict.customer_outlook(t, args.get("entity"), args.get("measure")),
+              "what_if": lambda: predict.what_if(t, args.get("target"), args.get("lever"), float(args.get("change") or 0)),
+              "growth_breakdown": lambda: predict.growth_breakdown(t, args.get("measure"), dim=args.get("dimension")),
+              "profit_leaks": lambda: predict.profit_leaks(t)}.get(name)
         if not fn:
             return {"error": f"Unknown tool {name}"}
         r = fn()
         if r.get("charts"):
             self.charts.extend({**c, "source": name} for c in r["charts"][:1])
         m = r.get("model")
-        if m and name != "data_health":
+        if m and name not in ("data_health", "growth_breakdown", "profit_leaks"):
             self.models.append({"purpose": STEP_LABEL[name].split(" with ")[0].replace("Training ", "").capitalize(),
                                 "target": r.get("target") or r.get("measure") or r.get("entity"), "table": t.name, **{
                                     k: m.get(k) for k in ("name", "metric", "score", "quality")}})
@@ -332,7 +362,9 @@ def _auto_brief(job: dict, box: Toolbox, question: str) -> dict:
     target = next((m for m in prof.get("measures", []) if re.search(r"profit|margin", m, re.I)), prof.get("primary_measure"))
     if target:
         plan.append(("key_drivers", {"table": t.name, "target": target}))
-    plan += [("segment", {"table": t.name}), ("detect_anomalies", {"table": t.name, "measure": prof.get("primary_measure")})]
+    plan += [("growth_breakdown", {"table": t.name}), ("profit_leaks", {"table": t.name}),
+             ("predict_customers", {"table": t.name}), ("segment", {"table": t.name}),
+             ("detect_anomalies", {"table": t.name, "measure": prof.get("primary_measure")})]
     for name, args in plan:
         st = _step(job, name, args)
         try:
@@ -341,9 +373,10 @@ def _auto_brief(job: dict, box: Toolbox, question: str) -> dict:
             r = {"error": str(e)[:200]}
         st.update(state="error" if r.get("error") else "done", summary=_summary_of(r))
         res[name] = r
-    _step(job, "submit_brief", {}, "done", "Brief ready")
     fc, dr, sg, an, hl = (res.get(k, {}) for k in ("forecast", "key_drivers", "segment", "detect_anomalies", "data_health"))
+    gb, lk, cu = (res.get(k, {}) for k in ("growth_breakdown", "profit_leaks", "predict_customers"))
     findings, decisions, kpis, risks = [], [], [], []
+    lead = None
     if not fc.get("error") and fc:
         chg = fc.get("change_vs_previous_pct")
         findings.append({"title": "Outlook for the next periods", "detail": " ".join(fc["findings"][:2]), "category": "growth",
@@ -358,18 +391,53 @@ def _auto_brief(job: dict, box: Toolbox, question: str) -> dict:
         tgt = dr["target"].replace("_", " ")
         findings.append({"title": f"What drives {tgt}", "detail": " ".join(dr["findings"][:3]),
                          "category": "profitability", "impact": "high" if dr["model"]["quality"] != "weak" else "medium"})
-        kpis.append({"label": f"{tgt.title()} driver model fit ({dr['model']['metric']})", "value": f"{dr['model']['score']:.2f}",
-                     "context": dr["model"]["name"], "tone": "neutral"})
         # the lever to act on: a driver that pushes the target down (e.g. discount), else the best category to grow
         drag = next((d for d in dr["drivers"] if d.get("direction") == "down" and d.get("effect")), None)
         cat = next((d for d in dr["drivers"] if d.get("effect") and "highest for" in d["effect"]), None)
         if drag:
-            decisions.append({"action": f"Set guardrails on {drag['feature'].replace('_', ' ')}: it is the biggest drag on {tgt}",
-                              "why": drag["effect"][0].upper() + drag["effect"][1:] + ".", "priority": "now", "owner": "Commercial team",
-                              "expected_impact": f"{drag['importance_pct']:.0f}% of what the model can explain about {tgt}"})
+            impact = f"{drag['importance_pct']:.0f}% of what the model can explain about {tgt}"
+            if drag["feature"] in prof.get("measures", []):
+                args = {"table": t.name, "target": dr["target"], "lever": drag["feature"], "change": -5 if ml.is_pct_col(drag["feature"], t.df[drag["feature"]]) else -10}
+                st = _step(job, "what_if", args)
+                try:
+                    wi = box.call("what_if", args)
+                except Exception as e:  # noqa: BLE001
+                    wi = {"error": str(e)[:200]}
+                st.update(state="error" if wi.get("error") else "done", summary=_summary_of(wi))
+                if not wi.get("error"):
+                    lead = (f"{drag['feature'].replace('_', ' ').capitalize()} is the biggest drag on {tgt}: cutting it "
+                            f"{wi['change_label'].lstrip('-')} is predicted to add {ml.fmt(wi['delta'])} ({wi['delta_pct']:+.1f}%)."
+                            if wi["delta"] > 0 and wi.get("delta_pct") is not None else None)
+                    impact = f"Simulated: {drag['feature'].replace('_', ' ')} {wi['change_label']} → {tgt} {'+' if wi['delta'] >= 0 else ''}{ml.fmt(wi['delta'])}" + (f" ({wi['delta_pct']:+.1f}%)" if wi.get("delta_pct") is not None else "")
+            decisions.insert(0, {"action": f"Set guardrails on {drag['feature'].replace('_', ' ')}: it is the biggest drag on {tgt}",
+                                 "why": drag["effect"][0].upper() + drag["effect"][1:] + ".", "priority": "now", "owner": "Commercial team",
+                                 "expected_impact": impact})
         if cat:
             decisions.append({"action": f"Shift effort towards the strongest {cat['feature'].replace('_', ' ')}",
                               "why": cat["effect"][0].upper() + cat["effect"][1:] + ".", "priority": "next", "owner": "Sales & Marketing"})
+    if gb.get("findings") and not gb.get("error"):
+        findings.append({"title": f"Why {gb['measure'].replace('_', ' ')} changed in {gb['period']}", "detail": " ".join(gb["findings"]),
+                         "category": "growth", "impact": "medium"})
+    if lk.get("findings") and not lk.get("error"):
+        findings.append({"title": "Where money is lost", "detail": " ".join(lk["findings"]), "category": "profitability", "impact": "high"})
+        kpis.insert(0, {"label": "Lost on loss-making records", "value": ml.fmt(-lk["loss_from_losing_records"]),
+                        "context": f"{lk['losing_share_pct']:.0f}% of records", "tone": "bad"})
+        if lk.get("segments"):
+            sgm = lk["segments"][0]
+            decisions.append({"action": f"Fix or reprice the biggest loss-maker: {sgm['segment']}",
+                              "why": f"It lost {ml.fmt(-sgm['loss'])} across {sgm['records']:,} records.", "priority": "now",
+                              "owner": "Pricing & Finance"})
+    if cu.get("findings") and not cu.get("error"):
+        findings.append({"title": f"Prediction: {cu['entity_noun']} over the next {cu['horizon_days']} days",
+                         "detail": " ".join(cu["findings"]), "category": "customers", "impact": "high"})
+        kpis.append({"label": f"Expected from existing {cu['entity_noun']} · next {cu['horizon_days']}d",
+                     "value": ml.fmt(cu["expected_value_next"]),
+                     "context": f"{cu['expected_change_pct']:+.1f}% vs last {cu['horizon_days']}d" if cu.get("expected_change_pct") is not None else "",
+                     "tone": "bad" if (cu.get("expected_change_pct") or 0) < 0 else "good"})
+        if cu.get("top_at_risk"):
+            decisions.append({"action": f"Account managers to contact the {min(10, cu['at_risk_count'] or 10)} highest-value at-risk {cu['entity_noun']} this week",
+                              "why": cu["findings"][1], "priority": "now", "owner": "Account management",
+                              "expected_impact": f"Protects up to {ml.fmt(cu['value_at_risk'])}"})
     if not sg.get("error") and sg.get("segments"):
         findings.append({"title": f"{sg.get('entity_label', sg['entity']).capitalize()} segments", "detail": " ".join(sg["findings"][1:4]),
                          "category": "customers", "impact": "medium"})
@@ -391,10 +459,11 @@ def _auto_brief(job: dict, box: Toolbox, question: str) -> dict:
     if len(decisions) < 2:
         decisions.append({"action": "Review these findings with the business owners and set targets for the top metric",
                           "why": "Turns the analysis into accountable actions.", "priority": "next", "owner": "Leadership"})
-    headline = (fc.get("findings") or dr.get("findings") or ["Here is what your data says."])[0]
+    _step(job, "submit_brief", {}, "done", "Brief ready")
+    headline = lead or (fc.get("findings") or dr.get("findings") or ["Here is what your data says."])[0]
     firsts = [f["detail"].split(". ")[0].rstrip(".") + "." for f in findings[:4]]
     summary = " ".join(x for x in firsts if x.rstrip(".") not in headline)
-    return {"headline": headline, "executive_summary": summary, "kpis": kpis[:4], "findings": findings[:6],
-            "decisions": decisions[:3], "risks": risks, "mode": "built-in", "model": None,
+    return {"headline": headline, "executive_summary": summary, "kpis": kpis[:4], "findings": findings[:8],
+            "decisions": decisions[:4], "risks": risks, "mode": "built-in", "model": None,
             "next_questions": [f"what drives {target}?" if target else "summarize", "top 10 customers by sales",
                                "forecast sales for next 12 months"][:3]}

@@ -113,7 +113,7 @@ document.addEventListener("click", (e) => {
 });
 
 /* ================================================================ views */
-const VIEWS = ["ask", "agent", "metrics", "library", "schedules", "connections", "wizard"];
+const VIEWS = ["ask", "agent", "predict", "metrics", "library", "schedules", "connections", "wizard"];
 function switchView(v) {
   const nav = v === "wizard" ? "connections" : v;
   $$("#viewNav button").forEach((b) => b.classList.toggle("active", b.dataset.view === nav));
@@ -126,6 +126,8 @@ function switchView(v) {
   if (v === "connections") loadConnections();
   if (v === "ask") { loadSources(); refreshWelcomeChips(); }
   if (v === "agent" && window.initAgentView) initAgentView();
+  if (v === "predict" && window.initPredictView) initPredictView();
+  $("#dataBtn")?.classList.toggle("active", nav === "connections");
 }
 $$("#viewNav button").forEach((b) => (b.onclick = () => switchView(b.dataset.view)));
 document.addEventListener("click", (e) => { const g = e.target.closest("[data-goto]"); if (g) { e.preventDefault(); switchView(g.dataset.goto); } });
@@ -264,8 +266,14 @@ function renderWelcome() {
     <h1>${u && u.name ? `${esc(u.name.split(" ")[0])}, what` : "What"} do you want to know about the business?</h1>
     <p>Ask in plain English across every connected source. Every answer is calculated from your data and comes with what changed, why, and what looks unusual${aiInfo.enabled ? ". Switch on <b>Claude</b> for open-ended questions" : ""}.</p>
     <div class="chips" id="welcomeChips"></div>
-    <div class="welcome-agent"><div><b>Need the big picture?</b><span>The Insights Agent runs forecasting, driver and segmentation models and writes a decision brief.</span></div>
-      <button class="btn primary" type="button" data-goto="agent">Open the agent</button></div></section>`;
+    <div class="features">
+      <button type="button" class="feature" data-goto="agent"><span class="f-ico"><svg viewBox="0 0 24 24"><path d="M3 13h4l2-6 4 12 3-8 2 2h3"/></svg></span>
+        <b>Insights Agent</b><span>Runs nine models on your data and writes a decision brief with actions, owners and expected impact.</span><em>Run an investigation</em></button>
+      <button type="button" class="feature" data-goto="predict"><span class="f-ico"><svg viewBox="0 0 24 24"><path d="M3 17l5-5 4 3 4-5"/><path d="M16 10l5-4" stroke-dasharray="2 2.5"/></svg></span>
+        <b>Predictions</b><span>Forecasts for every metric, customers likely to spend less, and what-if scenarios such as a discount cut.</span><em>See what's next</em></button>
+      <button type="button" class="feature" data-goto="metrics"><span class="f-ico"><svg viewBox="0 0 24 24"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg></span>
+        <b>Live metrics</b><span>Every measure tracked against the previous period, with what moved it and anything unusual.</span><em>Open metrics</em></button>
+    </div></section>`;
   refreshWelcomeChips();
 }
 async function refreshWelcomeChips() {

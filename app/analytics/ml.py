@@ -21,7 +21,7 @@ import warnings
 import numpy as np
 import pandas as pd
 
-from .common import GRAIN_RULE, fmt, is_pct_col, period_label, time_series
+from .common import GRAIN_RULE, fmt, is_pct_col, period_label, time_series  # noqa: F401  (re-exported)
 
 MAX_ROWS = 15_000
 RNG = 42
@@ -437,11 +437,11 @@ def anomalies(table, measure: str | None = None, date_col: str | None = None, gr
 
 # ------------------------------------------------------------------ forecast
 def forecast_metric(table, measure: str | None = None, date_col: str | None = None, periods: int = 6,
-                    grain: str | None = None) -> dict:
+                    grain: str | None = None, count: bool = False) -> dict:
     from .forecasting import clean_grain_series, forecast
 
     df, prof = table.df, table.profile or {}
-    meas = resolve_column(table, measure, ("measure",)) or prof.get("primary_measure")
+    meas = None if count else (resolve_column(table, measure, ("measure",)) or prof.get("primary_measure"))
     date = _date_col(table, date_col)
     if not date:
         return {"error": "No date column to forecast over."}

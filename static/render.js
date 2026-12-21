@@ -223,7 +223,7 @@ function drawChart(canvas, spec, mini = false) {
   const pct = spec.format === "percent";
   const fmt = (v) => compact(v, pct);
   const visible = (spec.series || []).filter((s) => !String(s.style || "").startsWith("band"));
-  const legend = { display: visible.length > 1, position: "bottom", labels: { boxWidth: 10, font: { size: mini ? 10 : 12 }, filter: (it) => !/80% range/.test(it.text) } };
+  const legend = { display: visible.length > 1 && !mini, position: "bottom", labels: { boxWidth: 10, font: { size: mini ? 10 : 12 }, filter: (it) => !/80% range/.test(it.text) } };
   const grid = { color: Chart.defaults.borderColor };
   const tick = { font: { size: mini ? 10 : 12 } };
   const npts = (spec.labels || []).length;
@@ -232,7 +232,20 @@ function drawChart(canvas, spec, mini = false) {
     interaction: { mode: "index", intersect: false },
     plugins: { legend, tooltip: { callbacks: { label: (c) => `${c.dataset.label}: ${fmt(c.parsed.y ?? c.parsed.x)}` } } } };
   let cfg;
-  if (spec.type === "scatter") {
+  if (spec.type === "waterfall") {
+    /* first and last bars are totals; the ones between float from the running total */
+    const v = spec.series[0].data;
+    let run = v[0];
+    const data = v.map((x, i) => {
+      if (i === 0 || i === v.length - 1) return [0, x];
+      const seg = [run, run + x]; run += x; return seg;
+    });
+    const colors = v.map((x, i) => (i === 0 || i === v.length - 1 ? PALETTE[0] : x >= 0 ? "#2E9E62" : NEG));
+    cfg = { type: "bar", data: { labels: spec.labels, datasets: [{ label: spec.series[0].name, data, backgroundColor: colors, borderRadius: 4, borderSkipped: false, maxBarThickness: 64 }] },
+      options: { ...base, plugins: { legend: { display: false }, tooltip: { callbacks: { label: (c) => {
+        const i = c.dataIndex; return (i === 0 || i === v.length - 1 ? "Total: " : (v[i] >= 0 ? "+" : "")) + fmt(v[i]); } } } },
+        scales: { x: { grid: { display: false }, ticks: tick }, y: { grid, ticks: { ...tick, callback: fmt } } } } };
+  } else if (spec.type === "scatter") {
     const pts = spec.series.find((s) => s.points);
     const line = spec.series.find((s) => s.line);
     cfg = { type: "scatter", data: { datasets: [

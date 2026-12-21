@@ -99,6 +99,18 @@ What Claude receives: table and column names, summary statistics, common categor
 
 Sampling keeps training to a few seconds on a small host (Render's free plan).
 
+### Predictions (`app/analytics/predict.py`, the **Predict** page)
+
+| Section | What it predicts / finds | Model and validation |
+|---|---|---|
+| Forecasts | every metric, next 3 periods with 80% ranges | backtested model tournament; accuracy badge from backtest error |
+| Customer outlook | expected spend per customer next 90 days; chance of going quiet (when churn happens in the data); slowing accounts vs their usual pace | features as of a past cut-off, labelled by what happened next; gradient boosting / linear vs run-rate baselines, best on backtest; ROC AUC for churn |
+| What-if simulator | effect on profit (or any measure) of changing a lever, e.g. discount −5 points | gradient boosting, cross-validated R² |
+| Why it changed | latest month vs previous month and same month last year: more/fewer orders vs bigger/smaller orders, biggest movers | exact decomposition |
+| Where money is lost | loss-making segments (1- and 2-way combinations), profit by discount band | segment scan |
+
+API: `GET /api/predict/forecasts`, `/api/predict/customers`, `/api/predict/growth`, `/api/predict/leaks`, `GET|POST /api/predict/whatif`. The agent has the same tools.
+
 ### Insights Agent API
 
 `POST /api/agent/run {"question": "optional decision you're facing"}` → `{"job_id"}`, then poll `GET /api/agent/jobs/{job_id}` for `steps` and, when `status` is `done`, the `result` brief.

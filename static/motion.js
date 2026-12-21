@@ -74,7 +74,7 @@
   }
 
   /* ---------------- cursor glow on cards */
-  const GLOW = ".mcard, .decision, .tile, .lib-card, .icard, .agent-empty > div, .welcome-agent";
+  const GLOW = ".mcard, .decision, .tile, .lib-card, .icard, .agent-empty > div, .welcome-agent, .feature";
   if (!reduced && matchMedia("(hover: hover)").matches) {
     document.addEventListener("pointermove", (e) => {
       const c = e.target.closest && e.target.closest(GLOW);
@@ -94,7 +94,7 @@
       g.dataset.staggered = "1";
       [...g.children].forEach((ch, i) => { ch.style.setProperty("--i", i); ch.classList.add("reveal"); });
     });
-    root.querySelectorAll?.(".metric-grid, .lib-grid, .decisions, .findings, .insight-grid").forEach((grid) => {
+    root.querySelectorAll?.(".metric-grid, .lib-grid, .decisions, .findings, .insight-grid, .fc-grid").forEach((grid) => {
       [...grid.children].forEach((ch, i) => { if (!ch.classList.contains("reveal")) { ch.style.setProperty("--i", i); ch.classList.add("reveal"); } });
     });
   }

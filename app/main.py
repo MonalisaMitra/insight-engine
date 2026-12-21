@@ -19,7 +19,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from . import agent, connmgr, llm, scheduler, sources, store
-from .analytics import pulse
+from .analytics import predict, pulse
 from .analytics.common import Result, apply_filters, period_label
 from .analytics.engine import run
 from .catalog import catalog
@@ -111,7 +111,7 @@ ASSET_V = _asset_version()
 
 def _versioned(name: str) -> HTMLResponse:
     html = open(os.path.join(STATIC, name), encoding="utf-8").read()
-    for a in ("style.css", "render.js", "app.js", "agent.js", "motion.js"):
+    for a in ("style.css", "render.js", "app.js", "agent.js", "predict.js", "motion.js"):
         html = html.replace(f"/static/{a}\"", f"/static/{a}?v={ASSET_V}\"")
     return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
 
@@ -556,6 +556,75 @@ def agent_job(jid: str):
     if not j:
         raise HTTPException(404, "Unknown or expired agent run.")
     return clean({k: v for k, v in j.items() if k != "started"} | {"elapsed_s": round(time.time() - j["started"], 1)})
+
+
+# ================================================================== predictions & business insights
+def _ptable(table: str | None):
+    sc = connmgr.scoped()
+    t = sc.get(table) if table else predict.main_table(sc)
+    if t is None:
+        raise HTTPException(400, "No data is selected. Add a connection and switch on Use for chat.")
+    return sc, t
+
+
+def _safe(fn):
+    try:
+        return clean(fn())
+    except Exception as e:  # noqa: BLE001
+        log.warning("prediction failed: %s", traceback.format_exc())
+        return {"error": f"Couldn't compute this: {e}"[:300]}
+
+
+@app.get("/api/predict/tables")
+def predict_tables():
+    sc = connmgr.scoped()
+    main = predict.main_table(sc)
+    return {"main": main.name if main else None,
+            "tables": [t.name for t in sc.tables.values() if t.profile.get("measures")]}
+
+
+@app.get("/api/predict/forecasts")
+def predict_forecasts(periods: int = 3):
+    sc = connmgr.scoped()
+    key = ("fc", periods) + tuple(sorted(predict.tkey(t) for t in sc.tables.values()))
+    return {"forecasts": _safe(lambda: predict.cached(key, lambda: predict.metric_forecasts(sc, max(1, min(periods, 12)))))}
+
+
+@app.get("/api/predict/customers")
+def predict_customers(table: str | None = None):
+    _, t = _ptable(table)
+    return _safe(lambda: predict.cached(("cust",) + predict.tkey(t), lambda: predict.customer_outlook(t)))
+
+
+@app.get("/api/predict/growth")
+def predict_growth(table: str | None = None):
+    _, t = _ptable(table)
+    return _safe(lambda: predict.cached(("growth",) + predict.tkey(t), lambda: predict.growth_breakdown(t)))
+
+
+@app.get("/api/predict/leaks")
+def predict_leaks(table: str | None = None):
+    _, t = _ptable(table)
+    return _safe(lambda: predict.cached(("leaks",) + predict.tkey(t), lambda: predict.profit_leaks(t)))
+
+
+@app.get("/api/predict/whatif")
+def predict_whatif_options(table: str | None = None):
+    _, t = _ptable(table)
+    return clean(predict.whatif_options(t))
+
+
+class WhatIfReq(BaseModel):
+    table: str | None = None
+    target: str | None = None
+    lever: str
+    change: float
+
+
+@app.post("/api/predict/whatif")
+def predict_whatif(r: WhatIfReq):
+    _, t = _ptable(r.table)
+    return _safe(lambda: predict.what_if(t, r.target, r.lever, max(-90.0, min(r.change, 200.0))))
 
 
 # ================================================================== pulse-style metrics
