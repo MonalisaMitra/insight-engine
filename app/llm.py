@@ -12,7 +12,8 @@ switch on:
                            (drivers, segments, anomalies, forecasts) to produce a decision brief.
 
 Environment variables
-  ANTHROPIC_API_KEY        turns the AI layer on (CLAUDE_API_KEY also works). Never commit it: set it in Render.
+  ANTHROPIC_API_KEY        turns the AI layer on (CLAUDE_API_KEY, or a sk-ant- key in AI_API_KEY, also works).
+                           Never commit it: set it in Render.
   CLAUDE_MODEL             chat model                        default claude-sonnet-5-5
   CLAUDE_MODEL_FAST        routing unclear questions          default claude-haiku-5-5
   CLAUDE_MODEL_INSIGHT     business-insight panel             default claude-sonnet-5-5
@@ -53,8 +54,16 @@ def _env(*names: str) -> str:
     return next((os.environ[n].strip() for n in names if os.environ.get(n, "").strip()), "")
 
 
+LEGACY_KEY_VARS = ("AI_API_KEY", "QWEN_API_KEY", "OLLAMA_API_KEY")
+
+
 def _key() -> str:
-    return _env("ANTHROPIC_API_KEY", "CLAUDE_API_KEY")
+    """ANTHROPIC_API_KEY (or CLAUDE_API_KEY). A Claude key (sk-ant-...) left in an older variable name such as
+    AI_API_KEY also works, so an existing deployment can keep its settings."""
+    k = _env("ANTHROPIC_API_KEY", "CLAUDE_API_KEY")
+    if k:
+        return k
+    return next((v for v in (_env(n) for n in LEGACY_KEY_VARS) if v.startswith("sk-ant-")), "")
 
 
 def enabled() -> bool:

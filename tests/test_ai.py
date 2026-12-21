@@ -28,7 +28,7 @@ def client():
 
 @pytest.fixture(autouse=True)
 def _fresh_ai_status(monkeypatch):
-    for k in KEYS + ("ANTHROPIC_BASE_URL", "CLAUDE_MODEL", "CLAUDE_MODEL_FAST", "CLAUDE_MODEL_DEEP", "CLAUDE_MODEL_AGENT", "AI_ENABLED"):
+    for k in KEYS + llm.LEGACY_KEY_VARS + ("ANTHROPIC_BASE_URL", "CLAUDE_MODEL", "CLAUDE_MODEL_FAST", "CLAUDE_MODEL_DEEP", "CLAUDE_MODEL_AGENT", "AI_ENABLED"):
         monkeypatch.delenv(k, raising=False)
     llm.STATUS.update(blocked_until=0.0, blocked_status=None, ok=None, error=None)
     llm._CATALOG.update(at=0, models=[])
@@ -311,3 +311,12 @@ def test_powerbi_dax_columns_are_cleaned(monkeypatch):
     cl.h = {}
     df = cl.dax("g", "d", "EVALUATE 'Sales'")
     assert list(df.columns) == ["Amount", "Region"]
+
+
+def test_claude_key_in_old_variable_name_is_used(monkeypatch):
+    monkeypatch.setenv("AI_API_KEY", "ollama-key")
+    assert not llm.enabled()                       # an old non-Claude key doesn't switch Claude on
+    monkeypatch.setenv("AI_API_KEY", "sk-ant-api03-test")
+    assert llm.enabled() and llm._headers()["x-api-key"] == "sk-ant-api03-test"
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-api03-preferred")
+    assert llm._headers()["x-api-key"] == "sk-ant-api03-preferred"
