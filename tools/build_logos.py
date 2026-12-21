@@ -1,4 +1,6 @@
-"""Vendor connector logos into static/logos/<type_id>.svg from Simple Icons (CC0) and Devicon (MIT)."""
+"""Vendor connector logos into static/logos/<type_id>.svg from Simple Icons (CC0), Devicon (MIT) and gilbarbara/logos (CC0).
+
+npm pack simple-icons devicon @iconify-json/logos, unpack to /tmp/si, /tmp/dv, /tmp/lg."""
 import json, os, re, sys
 SI = "/tmp/si/package"; DV = "/tmp/dv/package/icons"; OUT = sys.argv[1]
 os.makedirs(OUT, exist_ok=True)
@@ -44,9 +46,16 @@ M = {
 for k, (src, name) in M.items():
     svg = dv(name) if src == "dv" else si(name)
     open(f"{OUT}/{k}.svg", "w").write(svg)
+LG = "/tmp/lg/package/icons.json"   # gilbarbara/logos via @iconify-json/logos (CC0)
+if os.path.exists(LG):
+    lg = json.load(open(LG))
+    for k, name in {"tableau": "tableau-icon", "powerbi": "microsoft-power-bi", "sap_hana": "sap"}.items():
+        ic = lg["icons"][name]
+        w, h = ic.get("width", lg.get("width", 256)), ic.get("height", lg.get("height", 256))
+        open(f"{OUT}/{k}.svg", "w").write(f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}">{ic["body"]}</svg>')
 for k, svg in generic.items():
     open(f"{OUT}/{k}.svg", "w").write(svg)
-open(f"{OUT}/CREDITS.md", "w").write("Brand icons from Simple Icons (CC0-1.0, simpleicons.org) and Devicon (MIT, devicon.dev). "
+open(f"{OUT}/CREDITS.md", "w").write("Brand icons from Simple Icons (CC0-1.0, simpleicons.org), Devicon (MIT, devicon.dev) and gilbarbara/logos (CC0-1.0). "
     "All logos are trademarks of their owners and are used only to identify the connector. "
     "To add or replace a logo, drop <connector_id>.svg (or .png) in this folder.\n")
 print(len(M) + len(generic), "logos")

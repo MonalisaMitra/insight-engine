@@ -62,14 +62,14 @@ def _email_html(s, res) -> str:
     ins = "".join(f"<li>{md(x)}</li>" for x in (res.get("insights") or [])[:6])
     url = os.environ.get("IE_PUBLIC_URL", "")
     return f"""<div style='font-family:Segoe UI,Arial,sans-serif;color:#191919;max-width:680px'>
-      <div style='color:#257de0;font-weight:700'>◆ Insight Engine · scheduled insight</div>
+      <div style='color:#0f766e;font-weight:700'>Data Insights powered by Halsa · scheduled insight</div>
       <h2 style='margin:8px 0'>{html.escape(s['title'])}</h2>
       <div style='color:#5f6670;font-size:13px'>Question: “{html.escape(s['question'])}”</div>
       <p style='font-size:16px'>{md(res.get('headline'))}</p>
       <table style='border-spacing:8px'><tr>{kpis}</tr></table>
       {f"<div style='background:#eef5ff;border-radius:10px;padding:12px 14px;margin:10px 0'><b style='color:#4a5bd4;font-size:12px'>INSIGHTS SUMMARY</b>{summ}</div>" if summ else ""}
       {f"<ul>{ins}</ul>" if ins else ""}
-      {f"<a href='{url}'>Open Insight Engine</a>" if url else ""}</div>"""
+      {f"<a href='{url}'>Open Data Insights</a>" if url else ""}</div>"""
 
 
 def send_email(s: dict, res: dict):

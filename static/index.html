@@ -2,147 +2,193 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Insight Engine</title>
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 16 16%22%3E%3Cpath d=%22M8 1l7 7-7 7-7-7z%22 fill=%22%236366f1%22/%3E%3C/svg%3E">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Data Insights powered by Halsa</title>
+  <meta name="theme-color" content="#0F2B30">
+  <link rel="icon" href="/static/logo.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/static/style.css">
   <script src="/static/vendor/chart.umd.min.js"></script>
   <script src="/static/vendor/html2canvas.min.js" defer></script>
 </head>
 <body>
-<header class="topbar">
-  <div class="brand"><span class="logo">◆</span> Insight Engine</div>
-  <nav class="views" id="viewNav">
-    <button data-view="ask" class="active">Ask</button>
-    <button data-view="metrics">Metrics</button>
-    <button data-view="library">Library</button>
-    <button data-view="schedules">Schedules</button>
-    <button data-view="connections">Connections</button>
+<div class="app">
+  <nav class="rail" aria-label="Main">
+    <a class="rail-logo" href="/" title="Data Insights powered by Halsa"><img src="/static/logo.svg" alt="Halsa" width="40" height="40"></a>
+    <div class="rail-nav" id="viewNav">
+      <button data-view="ask" class="active" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v11H9l-5 4z"/></svg><span>Ask</span></button>
+      <button data-view="agent" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 13h4l2-6 4 12 3-8 2 2h3"/></svg><span>Agent</span></button>
+      <button data-view="metrics" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg><span>Metrics</span></button>
+      <button data-view="library" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h12v18l-6-4-6 4z"/></svg><span>Library</span></button>
+      <button data-view="schedules" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 7v5l3 2"/></svg><span>Schedules</span></button>
+      <button data-view="connections" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><ellipse cx="12" cy="6" rx="7" ry="3"/><path d="M5 6v12c0 1.7 3.1 3 7 3s7-1.3 7-3V6M5 12c0 1.7 3.1 3 7 3s7-1.3 7-3"/></svg><span>Data</span></button>
+    </div>
   </nav>
-  <div class="top-right">
-    <button class="scope-pill-top" id="scopeBtn" type="button">All data · your access applied</button>
-    <div class="popover hidden" id="scopePop"></div>
-    <button class="icon-btn" id="themeBtn" type="button" title="Toggle dark mode" aria-label="Toggle dark mode">☾</button>
-    <button class="avatar" id="avatarBtn" type="button" title="Your profile">U</button>
-    <div class="popover hidden" id="avatarPop"></div>
-  </div>
-</header>
 
-<div class="layout" id="layout">
-  <aside class="sidebar" id="sidebar">
-    <button class="btn primary full" id="newChat">＋ New chat</button>
-    <div class="side-label">Chats <button class="linkbtn tiny" id="clearChats" title="Delete all chats">Clear</button></div>
-    <div id="chatList" class="chat-list"></div>
-    <div class="side-label">Tables in scope <button class="linkbtn tiny" data-goto="connections">Manage</button></div>
-    <div id="sources" class="sources"></div>
-    <label class="auto-scope"><input type="radio" name="scope" value="" checked> Auto-detect table</label>
-  </aside>
-
-  <!-- ASK -->
-  <main class="main" id="askView">
-    <div id="thread" class="thread"></div>
-    <form class="composer" id="composer">
-      <div class="scope-pill" id="scopePill" title="Table the question will run on">Auto</div>
-      <input id="q" autocomplete="off" placeholder="e.g. why did sales change last month?" />
-      <button class="ai-toggle hidden" id="aiToggle" type="button">✨ AI</button>
-      <select class="ai-model hidden" id="aiModel" title="Which AI model to use"></select>
-      <button class="btn primary" type="submit">Ask</button>
-    </form>
-  </main>
-
-  <!-- METRICS -->
-  <main class="main hidden" id="metricsView">
-    <div class="page">
-      <div class="page-head">
-        <div><h1>Metrics</h1><div class="sub">Every measure with a date becomes a metric. Each one is compared with an earlier period and explained automatically.</div></div>
-        <div class="controls">
-          <label>Time grain
-            <select id="grainSel"><option value="">Auto</option><option value="D">Day</option><option value="W">Week</option>
-              <option value="M">Month</option><option value="Q">Quarter</option><option value="Y">Year</option></select></label>
-          <label>Compare to
-            <select id="compareSel"><option value="prev">Previous period</option><option value="yoy">Same period last year</option></select></label>
-        </div>
+  <div class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-name">Data Insights</span>
+        <span class="brand-by">powered by <b>Halsa</b></span>
       </div>
-      <div id="metricGrid" class="metric-grid"></div>
-      <div id="metricDetail" class="hidden"></div>
-    </div>
-  </main>
+      <div class="top-right">
+        <button class="scope-pill-top" id="scopeBtn" type="button">All data · your access applied</button>
+        <div class="popover hidden" id="scopePop"></div>
+        <button class="icon-btn" id="themeBtn" type="button" title="Switch light or dark" aria-label="Switch light or dark">☾</button>
+        <button class="avatar" id="avatarBtn" type="button" title="Your profile">U</button>
+        <div class="popover hidden" id="avatarPop"></div>
+      </div>
+    </header>
 
-  <!-- LIBRARY -->
-  <main class="main hidden" id="libraryView">
-    <div class="page">
-      <div class="page-head"><div><h1>Library</h1><div class="sub">Answers you saved. Refresh any of them to re-run the question on the latest data.</div></div></div>
-      <div id="libraryList" class="lib-grid"></div>
-      <div id="libraryDetail" class="hidden"></div>
-    </div>
-  </main>
+    <div class="layout" id="layout">
+      <aside class="sidebar" id="sidebar">
+        <button class="btn primary full" id="newChat" type="button">New chat</button>
+        <div class="side-label">Chats <button class="linkbtn tiny" id="clearChats" type="button" title="Delete all chats">Clear</button></div>
+        <div id="chatList" class="chat-list"></div>
+        <div class="side-label">Tables in scope <button class="linkbtn tiny" data-goto="connections" type="button">Manage</button></div>
+        <div id="sources" class="sources"></div>
+        <label class="auto-scope"><input type="radio" name="scope" value="" checked> Auto-detect table</label>
+      </aside>
 
-  <!-- SCHEDULES -->
-  <main class="main hidden" id="schedulesView">
-    <div class="page">
-      <div class="page-head"><div><h1>Schedules</h1><div class="sub" id="schedSub">Questions that re-run automatically and send their answer.</div></div></div>
-      <div id="scheduleList"></div>
-      <div id="scheduleDetail" class="hidden"></div>
-    </div>
-  </main>
+      <!-- ASK -->
+      <main class="main" id="askView">
+        <div id="thread" class="thread"></div>
+        <form class="composer" id="composer">
+          <div class="composer-box">
+            <div class="scope-pill" id="scopePill" title="Table the question will run on">Auto</div>
+            <input id="q" autocomplete="off" placeholder="Ask about your data, e.g. why did sales change last month?" aria-label="Your question">
+            <button class="ai-toggle hidden" id="aiToggle" type="button">Claude</button>
+            <select class="ai-model hidden" id="aiModel" title="Which Claude model to use" aria-label="Claude model"></select>
+            <button class="btn primary send" type="submit" aria-label="Ask">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h13M13 6l6 6-6 6"/></svg></button>
+          </div>
+        </form>
+      </main>
 
-  <!-- CONNECTIONS: history -->
-  <main class="main hidden" id="connectionsView">
-    <div class="page wide">
-      <div class="page-head">
-        <div><h1>Connection History</h1><div class="sub" id="connSub">Every data source you've connected. Switch on <b>Use for chat</b> for the ones questions should run on.</div></div>
-        <div class="head-actions" id="connActions">
-          <div class="dropdown">
-            <button class="btn primary" id="addConnBtn" type="button">Add connection ▾</button>
-            <div class="menu hidden" id="addConnMenu">
-              <button type="button" data-add="single">Single Database</button>
-              <button type="button" data-add="multi">Multiple Database</button>
+      <!-- AGENT -->
+      <main class="main hidden" id="agentView">
+        <div class="page agent-page">
+          <section class="agent-hero">
+            <div class="agent-intro">
+              <h1>Insights Agent</h1>
+              <p class="sub">The agent reads your data, picks the right model for each job (forecasting, driver analysis, customer segmentation, anomaly detection) and writes a brief with the decisions worth taking.</p>
+            </div>
+            <form class="agent-ask" id="agentForm">
+              <label for="agentQ">What decision are you facing? <span class="muted">Optional</span></label>
+              <div class="agent-row">
+                <input id="agentQ" autocomplete="off" placeholder="e.g. Where are we losing margin, and what should we change next quarter?">
+                <button class="btn primary" type="submit" id="agentRun">Run investigation</button>
+              </div>
+              <div class="agent-meta" id="agentMeta"></div>
+            </form>
+          </section>
+          <div class="agent-body">
+            <ol class="trail hidden" id="agentTrail" aria-live="polite"></ol>
+            <div id="agentResult"></div>
+          </div>
+        </div>
+      </main>
+
+      <!-- METRICS -->
+      <main class="main hidden" id="metricsView">
+        <div class="page">
+          <div class="page-head">
+            <div><h1>Metrics</h1><div class="sub">Every measure with a date becomes a metric, compared with an earlier period and explained automatically.</div></div>
+            <div class="controls">
+              <label>Time grain
+                <select id="grainSel"><option value="">Auto</option><option value="D">Day</option><option value="W">Week</option>
+                  <option value="M">Month</option><option value="Q">Quarter</option><option value="Y">Year</option></select></label>
+              <label>Compare to
+                <select id="compareSel"><option value="prev">Previous period</option><option value="yoy">Same period last year</option></select></label>
+            </div>
+          </div>
+          <div id="metricGrid" class="metric-grid"></div>
+          <div id="metricDetail" class="hidden"></div>
+        </div>
+      </main>
+
+      <!-- LIBRARY -->
+      <main class="main hidden" id="libraryView">
+        <div class="page">
+          <div class="page-head"><div><h1>Library</h1><div class="sub">Answers and briefs you saved. Refresh any of them to re-run on the latest data.</div></div></div>
+          <div id="libraryList" class="lib-grid"></div>
+          <div id="libraryDetail" class="hidden"></div>
+        </div>
+      </main>
+
+      <!-- SCHEDULES -->
+      <main class="main hidden" id="schedulesView">
+        <div class="page">
+          <div class="page-head"><div><h1>Schedules</h1><div class="sub" id="schedSub">Questions that re-run automatically and send their answer.</div></div></div>
+          <div id="scheduleList"></div>
+          <div id="scheduleDetail" class="hidden"></div>
+        </div>
+      </main>
+
+      <!-- CONNECTIONS: history -->
+      <main class="main hidden" id="connectionsView">
+        <div class="page wide">
+          <div class="page-head">
+            <div><h1>Data connections</h1><div class="sub" id="connSub">Every data source you've connected. Switch on <b>Use for chat</b> for the ones questions should run on.</div></div>
+            <div class="head-actions" id="connActions">
+              <div class="dropdown">
+                <button class="btn primary" id="addConnBtn" type="button">Add connection ▾</button>
+                <div class="menu hidden" id="addConnMenu">
+                  <button type="button" data-add="single">Single source</button>
+                  <button type="button" data-add="multi">Combine sources</button>
+                </div>
+              </div>
+            </div>
+            <div class="head-actions hidden" id="multiActions">
+              <button class="btn" type="button" id="multiCancel">Cancel</button>
+              <button class="btn primary" type="button" id="multiContinue">Continue</button>
+            </div>
+          </div>
+          <div class="filters-row">
+            <div class="search"><span aria-hidden="true">⌕</span><input id="connSearch" placeholder="Search connections" aria-label="Search connections"></div>
+            <select id="connType" aria-label="Source type"><option value="">All source types</option></select>
+            <span class="muted">Created between</span><input type="date" id="connFrom" aria-label="From"><span class="muted">and</span><input type="date" id="connTo" aria-label="To">
+          </div>
+          <div class="table-card"><table class="conn-table" id="connTable"></table></div>
+        </div>
+      </main>
+
+      <!-- CONNECTIONS: wizard -->
+      <main class="main hidden" id="wizardView">
+        <div class="page wide">
+          <button class="back-link" type="button" data-goto="connections">‹ Data connections</button>
+          <h1 class="wiz-title" id="wizTitle">Connect a data source</h1>
+          <div class="sub">Connect a source, keep only the tables that matter, and add the business rules the analysis should follow.</div>
+          <ol class="stepper" id="stepper">
+            <li data-step="1"><span class="dot">1</span><b>Connect</b><small>Source &amp; credentials</small></li>
+            <li data-step="2"><span class="dot">2</span><b>Select objects</b><small>Narrow the scope</small></li>
+            <li data-step="3"><span class="dot">3</span><b>Rules</b><small>Teach the context</small></li>
+            <li data-step="4"><span class="dot">4</span><b>Review &amp; save</b><small>Confirm and go live</small></li>
+          </ol>
+          <div class="wiz-card">
+            <div class="wiz-body" id="wizBody"></div>
+            <div class="wiz-foot">
+              <div class="wiz-status" id="wizStatus"></div>
+              <button class="btn" type="button" id="wizBack">Cancel</button>
+              <button class="btn primary" type="button" id="wizNext">Test &amp; continue</button>
             </div>
           </div>
         </div>
-        <div class="head-actions hidden" id="multiActions">
-          <button class="btn" type="button" id="multiCancel">Cancel</button>
-          <button class="btn primary" type="button" id="multiContinue">Continue</button>
-        </div>
-      </div>
-      <div class="filters-row">
-        <div class="search"><span>⌕</span><input id="connSearch" placeholder="Search connections"></div>
-        <select id="connType"><option value="">All source types</option></select>
-        <span class="muted">Created between</span><input type="date" id="connFrom"><span class="muted">and</span><input type="date" id="connTo">
-      </div>
-      <div class="table-card"><table class="conn-table" id="connTable"></table></div>
+      </main>
     </div>
-  </main>
-
-  <!-- CONNECTIONS: wizard -->
-  <main class="main hidden" id="wizardView">
-    <div class="page wide">
-      <button class="back-link" type="button" data-goto="connections">‹ Connection history</button>
-      <h1 class="wiz-title" id="wizTitle">Data Connection Wizard</h1>
-      <div class="sub">Connect a source, keep only the tables that matter, and add the business rules Insight Engine should follow — a tighter scope means faster, sharper answers.</div>
-      <ol class="stepper" id="stepper">
-        <li data-step="1"><span class="dot">1</span><b>Connect</b><small>Source &amp; credentials</small></li>
-        <li data-step="2"><span class="dot">2</span><b>Select objects</b><small>Narrow the scope</small></li>
-        <li data-step="3"><span class="dot">3</span><b>Rules</b><small>Teach the context</small></li>
-        <li data-step="4"><span class="dot">4</span><b>Review &amp; save</b><small>Confirm and go live</small></li>
-      </ol>
-      <div class="wiz-card">
-        <div class="wiz-body" id="wizBody"></div>
-        <div class="wiz-foot">
-          <div class="wiz-status" id="wizStatus"></div>
-          <button class="btn" type="button" id="wizBack">Cancel</button>
-          <button class="btn primary" type="button" id="wizNext">Test &amp; continue</button>
-        </div>
-      </div>
-    </div>
-  </main>
+  </div>
 </div>
 
-<!-- generic modal -->
-<div class="modal-bg hidden" id="modal"><div class="modal" id="modalBox"></div></div>
-<div class="toast hidden" id="toast"></div>
+<div class="modal-bg hidden" id="modal"><div class="modal" id="modalBox" role="dialog" aria-modal="true"></div></div>
+<div class="toast hidden" id="toast" role="status"></div>
 
 <script src="/static/render.js"></script>
 <script src="/static/app.js"></script>
+<script src="/static/agent.js"></script>
 </body>
 </html>

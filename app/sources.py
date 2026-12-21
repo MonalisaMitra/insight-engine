@@ -67,6 +67,12 @@ SOURCE_TYPES: dict[str, dict] = {
                "fields": [{**F_HOST, "half": True}, _port(1521),
                           {"key": "database", "label": "Service name", "placeholder": "ORCLPDB1", "required": True},
                           {**F_USER, "half": True}, {**F_PASS, "half": True}, F_SCHEMA]},
+    "sap_hana": {"label": "SAP HANA", "group": "databases", "icon": "sap_hana",
+                 "fields": [{**F_HOST, "placeholder": "xxxx.hana.trial-us10.hanacloud.ondemand.com", "half": True}, _port(443),
+                            {**F_USER, "half": True}, {**F_PASS, "half": True}, F_SCHEMA,
+                            {"key": "encrypt", "label": "Encrypt connection (TLS)", "type": "checkbox", "default": True, "advanced": True}],
+                 "hint": "SAP HANA Cloud, SAP Datasphere (database user) or on-premise HANA. HANA Cloud uses port 443; "
+                         "on-premise is usually 3<instance>15 (e.g. 30015). Leave Schema empty to use the user's own schema."},
     "rds_mysql": {"label": "AWS RDS MySQL", "group": "databases", "icon": "aws",
                   "fields": [{**F_HOST, "placeholder": "mydb.abc123.ap-south-1.rds.amazonaws.com", "half": True}, _port(3306), F_DB,
                              {**F_USER, "half": True}, {**F_PASS, "half": True},
@@ -101,8 +107,22 @@ SOURCE_TYPES: dict[str, dict] = {
                            {"key": "token_name", "label": "PAT name", "required": True, "half": True},
                            {"key": "token_secret", "label": "PAT secret", "type": "password", "secret": True, "required": True, "half": True}],
                 "hint": "Site content URL is the part after /site/ in your browser's address bar (not the display name). "
-                        "Use a dedicated PAT for Insight Engine — a PAT signed in elsewhere at the same time gets logged out. "
+                        "Use a dedicated PAT for Data Insights — a PAT signed in elsewhere at the same time gets logged out. "
                         "Views (worksheets & dashboards) and published data sources appear as objects in the next step."},
+    "powerbi": {"label": "Power BI", "group": "apps", "icon": "powerbi",
+                "fields": [{"key": "auth_mode", "label": "Sign-in method", "default": "Service principal",
+                            "options": ["Service principal", "Access token"]},
+                           {"key": "tenant_id", "label": "Tenant ID", "required": True, "half": True, "when": {"auth_mode": ["Service principal"]}},
+                           {"key": "client_id", "label": "Client (app) ID", "required": True, "half": True, "when": {"auth_mode": ["Service principal"]}},
+                           {"key": "client_secret", "label": "Client secret", "type": "password", "secret": True, "required": True,
+                            "when": {"auth_mode": ["Service principal"]}},
+                           {"key": "access_token", "label": "Access token", "type": "password", "secret": True, "required": True,
+                            "when": {"auth_mode": ["Access token"]}},
+                           {"key": "workspace", "label": "Workspace (optional)", "placeholder": "all workspaces the app can see", "half": True},
+                           {"key": "tables", "label": "Tables (optional)", "placeholder": "Sales, Customers", "half": True, "advanced": True}],
+                "hint": "Reads semantic models (datasets) with DAX through the Power BI REST API. Use a Microsoft Entra app, "
+                        "allow service principals in the Power BI admin portal, and add the app to the workspace as a Member "
+                        "or Viewer with Build permission. Each table becomes an object you can pick."},
     "salesforce": {"label": "Salesforce", "group": "mcp", "icon": "salesforce", "fields": SF_FIELDS,
                    "hint": "Works with any org: every queryable standard and custom object is discovered automatically, "
                            "lookups become readable names, and columns use your org's field labels."},
@@ -117,7 +137,7 @@ _BADGES = {"mysql": ("My", "#00758f"), "postgresql": ("Pg", "#336791"), "mssql":
            "rds_mysql": ("RDS", "#ff9900"), "sqlite": ("SQ", "#0f80cc"), "sql_url": ("DB", "#6b7280"), "excel": ("XLS", "#1d6f42"),
            "csv": ("CSV", "#475569"), "xml": ("XML", "#2563eb"), "folder": ("▤", "#d4a017"), "pdf": ("PDF", "#d93025"),
            "parquet": ("PQ", "#3b82f6"), "sharepoint": ("SP", "#038387"), "web": ("URL", "#6b7280"), "tableau": ("Tb", "#e97627"),
-           "salesforce": ("SF", "#00a1e0")}
+           "salesforce": ("SF", "#00a1e0"), "sap_hana": ("SAP", "#0070f2"), "powerbi": ("BI", "#f2c811")}
 for _k, (_b, _c) in _BADGES.items():
     SOURCE_TYPES[_k].update(badge=_b, color=_c)
 SOURCE_TYPES.update(EXTRA_TYPES)
@@ -134,11 +154,32 @@ def _logo(type_id: str) -> str | None:
     return None
 
 
-def public_types() -> list[dict]:
-    order = {"databases": 0, "files": 1, "cloud": 2, "apps": 3, "mcp": 4}
-    items = [{"id": k, "logo": _logo(k), **{kk: vv for kk, vv in v.items() if kk not in ("family", "engine", "impl", "flavor")}}
-             for k, v in SOURCE_TYPES.items()]
-    return sorted(items, key=lambda t: (order.get(t["group"], 9), t["id"] in ("sqlite", "sql_url"), t["label"].lower()))
+# The connectors shown in the wizard (at most 10, in this order). Saved connections of any other type keep working.
+# Override with IE_CONNECTORS=salesforce,tableau,... (any ids from SOURCE_TYPES).
+VISIBLE_DEFAULT = ["salesforce", "sf_data_cloud", "tableau", "powerbi", "excel", "csv", "oracle", "sap_hana", "mssql", "snowflake"]
+SHOWCASE_GROUP = {"salesforce": "apps", "sf_data_cloud": "apps", "tableau": "apps", "powerbi": "apps",
+                  "excel": "files", "csv": "files", "oracle": "databases", "sap_hana": "databases", "mssql": "databases",
+                  "snowflake": "databases"}
+
+
+def visible_ids() -> list[str]:
+    raw = [x.strip() for x in os.environ.get("IE_CONNECTORS", "").split(",") if x.strip()]
+    ids = [x for x in (raw or VISIBLE_DEFAULT) if x in SOURCE_TYPES]
+    return list(dict.fromkeys(ids))[:10]
+
+
+def public_types(include_hidden: bool = False) -> list[dict]:
+    vis = visible_ids()
+    items = []
+    for k, v in SOURCE_TYPES.items():
+        if k not in vis and not include_hidden:
+            continue
+        t = {"id": k, "logo": _logo(k), **{kk: vv for kk, vv in v.items() if kk not in ("family", "engine", "impl", "flavor")}}
+        if k in vis:
+            t["group"] = SHOWCASE_GROUP.get(k, t["group"] if t["group"] in ("apps", "files", "databases") else "apps")
+        t["hidden"] = k not in vis
+        items.append(t)
+    return sorted(items, key=lambda t: (t["hidden"], vis.index(t["id"]) if t["id"] in vis else 99, t["label"].lower()))
 
 
 # ====================================================================== databases
@@ -169,6 +210,11 @@ def db_url(type_: str, c: dict) -> tuple[str | URL, dict]:
         url = URL.create("mssql+pymssql", database=c.get("database"), **common)
     elif type_ == "oracle":
         url = URL.create("oracle+oracledb", **common, query={"service_name": c.get("database") or ""})
+    elif type_ == "sap_hana":
+        enc = c.get("encrypt", True) not in (False, "false", "off", 0)
+        url = URL.create("hana+hdbcli", username=common["username"], password=common["password"], host=c.get("host"),
+                         port=int(c.get("port") or 443),
+                         query={"encrypt": "true", "sslValidateCertificate": "true"} if enc else {})
     elif type_ == "sql_url":
         url = c["url"]
     else:
@@ -207,7 +253,7 @@ def _db_objects(type_, c, files):
     eng = _engine(type_, c, files)
     try:
         with eng.connect() as cx:
-            cx.execute(text("SELECT 1" if eng.dialect.name != "oracle" else "SELECT 1 FROM dual"))
+            cx.execute(text({"oracle": "SELECT 1 FROM dual", "hana": "SELECT 1 FROM DUMMY"}.get(eng.dialect.name, "SELECT 1")))
         try:
             insp = inspect(eng)
             default = insp.default_schema_name
@@ -215,7 +261,7 @@ def _db_objects(type_, c, files):
             return _info_schema_objects(eng, c), {"dialect": eng.dialect.name}
         schemas = [c["schema"]] if c.get("schema") else [s for s in insp.get_schema_names()
                                                          if s.lower() not in SYSTEM_SCHEMAS and not s.lower().startswith(("pg_", "apex_"))]
-        if eng.dialect.name == "oracle" and not c.get("schema"):
+        if eng.dialect.name in ("oracle", "hana") and not c.get("schema"):
             schemas = [default]
         out = []
         for s in schemas[:20]:
@@ -426,7 +472,7 @@ def _tableau_sign_in(c):
                          f"1) Site = content URL '{site or '(default site)'}' (from the browser address bar after /site/, not the display name); "
                          "2) PAT name exactly as shown in My Account Settings (case-sensitive); "
                          "3) the PAT secret is current — a PAT is revoked after 15 days unused, expires, and is invalidated when the same PAT "
-                         "signs in somewhere else at the same time (create a dedicated PAT for Insight Engine); "
+                         "signs in somewhere else at the same time (create a dedicated PAT for Data Insights); "
                          "4) Server URL is your pod, e.g. https://prod-apsoutheast-b.online.tableau.com.") from None
     return server
 
@@ -514,7 +560,7 @@ def _sf_load(c, objects, limit=None):
 
 
 # ====================================================================== dispatch
-DB_TYPES = {"mysql", "postgresql", "mssql", "oracle", "rds_mysql", "sqlite", "sql_url"} | \
+DB_TYPES = {"mysql", "postgresql", "mssql", "oracle", "rds_mysql", "sqlite", "sql_url", "sap_hana"} | \
     {k for k, v in EXTRA_TYPES.items() if v["family"] == "sqlalchemy"}
 FILE_TYPES = {"excel", "csv", "xml", "folder", "pdf", "parquet"}
 
@@ -546,6 +592,9 @@ def list_objects(type_: str, c: dict, files: list) -> tuple[list[dict], dict]:
         return [{"name": n, "kind": k, "detail": f"{len(df):,} rows · {df.shape[1]} columns"} for n, df, _, k in frames], {}
     if type_ == "tableau":
         return _tableau_objects(c), {}
+    if type_ == "powerbi":
+        from . import powerbi
+        return powerbi.list_objects(c)
     if type_ == "salesforce":
         from . import salesforce
         return salesforce.list_objects(c)
@@ -565,6 +614,9 @@ def load(type_: str, c: dict, objects: list, files: list, limit: int | None = No
         return [f for f in frames if f[0] in names], warns
     if type_ == "tableau":
         return _tableau_load(c, objects)
+    if type_ == "powerbi":
+        from . import powerbi
+        return powerbi.load(c, objects, limit)
     if type_ == "salesforce":
         return _sf_load(c, objects, limit)
     raise ValueError(type_)

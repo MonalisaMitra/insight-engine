@@ -1,4 +1,4 @@
-"""Insight Engine — FastAPI backend.
+"""Data Insights powered by Halsa — FastAPI backend.
 
 Run:  uvicorn app.main:app --reload     then open http://localhost:8000
 """
@@ -18,7 +18,7 @@ from fastapi.responses import HTMLResponse, FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import connmgr, llm, scheduler, sources, store
+from . import agent, connmgr, llm, scheduler, sources, store
 from .analytics import pulse
 from .analytics.common import Result, apply_filters, period_label
 from .analytics.engine import run
@@ -32,7 +32,7 @@ log = logging.getLogger("insight-engine")
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STATIC = os.path.join(ROOT, "static")
 
-app = FastAPI(title="Insight Engine", version="3.0")
+app = FastAPI(title="Data Insights powered by Halsa", version="4.0")
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
 SESSIONS: dict[str, dict] = {}
 
@@ -111,7 +111,7 @@ ASSET_V = _asset_version()
 
 def _versioned(name: str) -> HTMLResponse:
     html = open(os.path.join(STATIC, name), encoding="utf-8").read()
-    for a in ("style.css", "render.js", "app.js"):
+    for a in ("style.css", "render.js", "app.js", "agent.js"):
         html = html.replace(f"/static/{a}\"", f"/static/{a}?v={ASSET_V}\"")
     return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
 
@@ -143,7 +143,7 @@ def health():
 # ================================================================== data connection wizard
 @app.get("/api/source-types")
 def source_types():
-    return {"types": sources.public_types()}
+    return {"types": sources.public_types(include_hidden=True)}
 
 
 @app.post("/api/wizard/upload")
@@ -499,7 +499,7 @@ def ask(r: AskReq):
     return run_question(q, r.table, r.scope, r.session_id, r.force_intent, mode, r.ai_model)
 
 
-# ================================================================== optional AI layer (Ollama Cloud / Qwen / any OpenAI-compatible API)
+# ================================================================== AI layer (Claude)
 @app.get("/api/ai/status")
 def ai_status(check: bool = False):
     return llm.ping() if check else llm.status()
@@ -523,12 +523,39 @@ class SummaryReq(BaseModel):
 @app.post("/api/ai/summary")
 def ai_summary(r: SummaryReq):
     if not llm.enabled():
-        raise HTTPException(400, "AI is not configured. Set AI_API_KEY.")
+        raise HTTPException(400, "AI is not configured. Set ANTHROPIC_API_KEY.")
     try:
         return llm.business_insight(r.question, r.result, model=llm.allowed_model(r.ai_model))
     except llm.AIError as e:
         # 503 = the AI account is unusable right now (bad key / no credits): the app stops asking until it's fixed
         raise HTTPException(503 if e.status in llm.ACCOUNT_ERRORS else 502, str(e)) from e
+
+
+# ================================================================== Insights Agent
+class AgentReq(BaseModel):
+    question: str = ""
+    scope: list[str] | None = None
+    ai_model: str | None = None
+
+
+@app.post("/api/agent/run")
+def agent_run(r: AgentReq):
+    sc = connmgr.scoped(r.scope)
+    if not sc.tables:
+        raise HTTPException(400, "No data is selected. Add a connection and switch on Use for chat.")
+
+    def tool(q: str) -> dict:
+        return run_question(q, None, r.scope, session_id=None, mode="engine")
+    jid = agent.start(sc, tool, r.question.strip()[:500], llm.allowed_model(r.ai_model))
+    return {"job_id": jid, "ai": agent.JOBS[jid]["ai"]}
+
+
+@app.get("/api/agent/jobs/{jid}")
+def agent_job(jid: str):
+    j = agent.get(jid)
+    if not j:
+        raise HTTPException(404, "Unknown or expired agent run.")
+    return clean({k: v for k, v in j.items() if k != "started"} | {"elapsed_s": round(time.time() - j["started"], 1)})
 
 
 # ================================================================== pulse-style metrics

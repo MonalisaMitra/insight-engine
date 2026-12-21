@@ -98,7 +98,7 @@ EXTRA_TYPES: dict[str, dict] = {
     "denodo": T("Denodo (deprecated)", "databases", "Dn", "#e4002b", PG(9996, "Virtual database"), "sqlalchemy", engine="postgresql",
                 hint="Connects to Denodo VDP's PostgreSQL-compatible ODBC port (default 9996)."),
     "denodo_jdbc": T("Denodo JDBC by Denodo Technologies", "databases", "Dn", "#e4002b", PG(9996, "Virtual database"), "sqlalchemy", engine="postgresql",
-                     hint="Denodo's JDBC listener is Java-only; Insight Engine uses the same VDP server's PostgreSQL-compatible port (9996)."),
+                     hint="Denodo's JDBC listener is Java-only; Data Insights uses the same VDP server's PostgreSQL-compatible port (9996)."),
     # ------------------------------------------------------------------ SQL Server family (pymssql)
     "azure_sql": T("Azure SQL Database", "databases", "AzS", "#0078d4", MSSQL("myserver.database.windows.net"), "sqlalchemy", engine="mssql"),
     "azure_synapse": T("Azure Synapse Analytics", "databases", "Syn", "#0078d4", MSSQL("myworkspace.sql.azuresynapse.net"), "sqlalchemy", engine="mssql"),
