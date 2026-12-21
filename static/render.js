@@ -3,6 +3,24 @@ const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const PALETTE = ["#13756E", "#E39B2E", "#3D6FB6", "#9A5BB5", "#5FA36A", "#C9604A", "#2BA3B5", "#7A8A3C"];
 const NEG = "#B9412B";
+const REDUCED = (() => { try { return matchMedia("(prefers-reduced-motion: reduce)").matches; } catch { return false; } })();
+/* charts grow in: bars one after another, lines drawn left to right */
+function growAnimation(n, mini) {
+  if (REDUCED) return false;
+  const step = Math.min(60, 700 / Math.max(n, 1));
+  return { duration: mini ? 700 : 900, easing: "easeOutQuart",
+    delay: (ctx) => (ctx.type === "data" && ctx.mode === "default" ? ctx.dataIndex * step + (ctx.datasetIndex || 0) * 120 : 0) };
+}
+function drawLineAnimation(n) {
+  if (REDUCED || n > 160) return growAnimation(n, false);
+  const each = 1100 / Math.max(n, 1);
+  const prevY = (ctx) => (ctx.index === 0 ? ctx.chart.scales.y.getPixelForValue(0)
+    : ctx.chart.getDatasetMeta(ctx.datasetIndex).data[ctx.index - 1]?.getProps(["y"], true).y);
+  return { x: { type: "number", easing: "linear", duration: each, from: NaN,
+              delay: (ctx) => (ctx.type !== "data" || ctx.xStarted ? 0 : ((ctx.xStarted = true), ctx.index * each)) },
+           y: { type: "number", easing: "linear", duration: each, from: prevY,
+              delay: (ctx) => (ctx.type !== "data" || ctx.yStarted ? 0 : ((ctx.yStarted = true), ctx.index * each)) } };
+}
 
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const md = (s) => esc(s).replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>").replace(/\*(.+?)\*/g, "<em>$1</em>");
@@ -187,7 +205,7 @@ function sparkline(canvas, spark, sentiment) {
   const color = sentiment === "bad" ? NEG : sentiment === "good" ? "#0a7d2c" : PALETTE[0];
   new Chart(canvas, { type: "line", data: { labels: spark.labels, datasets: [{ data: spark.values, borderColor: color, borderWidth: 2,
       pointRadius: spark.values.map((_, i) => (i === spark.values.length - 1 ? 3 : 0)), pointBackgroundColor: color, tension: 0.3, fill: false }] },
-    options: { responsive: true, maintainAspectRatio: false, animation: false, plugins: { legend: { display: false },
+    options: { responsive: true, maintainAspectRatio: false, animation: drawLineAnimation(spark.values.length), plugins: { legend: { display: false },
       tooltip: { callbacks: { label: (c) => compact(c.parsed.y) } } }, scales: { x: { display: false }, y: { display: false } } } });
 }
 
@@ -208,7 +226,9 @@ function drawChart(canvas, spec, mini = false) {
   const legend = { display: visible.length > 1, position: "bottom", labels: { boxWidth: 10, font: { size: mini ? 10 : 12 }, filter: (it) => !/80% range/.test(it.text) } };
   const grid = { color: Chart.defaults.borderColor };
   const tick = { font: { size: mini ? 10 : 12 } };
-  const base = { responsive: true, maintainAspectRatio: false, animation: { duration: 250 },
+  const npts = (spec.labels || []).length;
+  const base = { responsive: true, maintainAspectRatio: false,
+    animation: spec.type === "line" && !mini ? drawLineAnimation(npts) : growAnimation(npts, mini),
     interaction: { mode: "index", intersect: false },
     plugins: { legend, tooltip: { callbacks: { label: (c) => `${c.dataset.label}: ${fmt(c.parsed.y ?? c.parsed.x)}` } } } };
   let cfg;

@@ -258,6 +258,9 @@ function setPinned(name) {
 function renderWelcome() {
   const u = me();
   $("#thread").innerHTML = `<section class="welcome" id="welcome">
+    <svg class="hero-pulse" viewBox="0 0 1200 160" preserveAspectRatio="none" aria-hidden="true">
+      <path class="hp-base" d="M0 110 H420 L455 110 L480 40 L512 150 L540 80 L560 110 H1200"/>
+      <path class="hp-run" d="M0 110 H420 L455 110 L480 40 L512 150 L540 80 L560 110 H1200"/></svg>
     <h1>${u && u.name ? `${esc(u.name.split(" ")[0])}, what` : "What"} do you want to know about the business?</h1>
     <p>Ask in plain English across every connected source. Every answer is calculated from your data and comes with what changed, why, and what looks unusual${aiInfo.enabled ? ". Switch on <b>Claude</b> for open-ended questions" : ""}.</p>
     <div class="chips" id="welcomeChips"></div>
@@ -297,8 +300,9 @@ async function ask(question, forceIntent = null, replace = null) {
   const thread = $("#thread");
   if (!replace) thread.appendChild(qBubble(question));
   const typing = document.createElement("div");
-  typing.className = "typing";
-  typing.textContent = aiPick === DEEP ? "Claude is running a deep analysis" : aiMode ? "Claude is analysing your data" : "Analysing";
+  typing.className = "thinking";
+  typing.innerHTML = `<div class="thinking-label"><span class="beat" aria-hidden="true"></span>${aiPick === DEEP ? "Claude is running a deep analysis" : aiMode ? "Claude is analysing your data" : "Analysing your data"}</div>
+    <div class="skel skel-h"></div><div class="skel-row"><div class="skel"></div><div class="skel"></div><div class="skel"></div></div><div class="skel skel-chart"></div>`;
   replace ? replace.el.replaceWith(typing) : thread.appendChild(typing);
   typing.scrollIntoView({ behavior: "smooth", block: "end" });
   try {

@@ -13,8 +13,13 @@
 <body>
 <div class="app">
   <nav class="rail" aria-label="Main">
-    <a class="rail-logo" href="/" title="Data Insights powered by Halsa"><img src="/static/logo.svg" alt="Halsa" width="40" height="40"></a>
+    <a class="rail-logo" href="/" title="Data Insights powered by Halsa">
+      <svg viewBox="0 0 48 48" role="img" aria-label="Halsa"><rect width="48" height="48" rx="12" fill="#13756E"/>
+        <path d="M13 11v26M35 11v26" stroke="#fff" stroke-width="5" stroke-linecap="round"/>
+        <path class="logo-beat" d="M13 27h6.5l4.5-11 4.5 11H35" fill="none" stroke="#fff" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+        <circle class="logo-dot" cx="24" cy="12.5" r="3.2" fill="#F2B14C"/></svg></a>
     <div class="rail-nav" id="viewNav">
+      <span class="rail-ind" aria-hidden="true"></span>
       <button data-view="ask" class="active" type="button">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v11H9l-5 4z"/></svg><span>Ask</span></button>
       <button data-view="agent" type="button">
@@ -190,5 +195,6 @@
 <script src="/static/render.js"></script>
 <script src="/static/app.js"></script>
 <script src="/static/agent.js"></script>
+<script src="/static/motion.js"></script>
 </body>
 </html>

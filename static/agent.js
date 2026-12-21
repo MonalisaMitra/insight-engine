@@ -75,6 +75,7 @@
     const question = $("#agentQ").value.trim();
     const btn = $("#agentRun");
     btn.disabled = true; btn.textContent = "Investigating…";
+    $("#agentForm").classList.add("running");
     $("#agentResult").innerHTML = "";
     $("#agentTrail").innerHTML = "";
     paintTrail([], true);
@@ -98,6 +99,7 @@
     clearInterval(polling); polling = null;
     const btn = $("#agentRun");
     btn.disabled = false; btn.textContent = "Run investigation";
+    $("#agentForm").classList.remove("running");
   }
 
   function fail(msg) {

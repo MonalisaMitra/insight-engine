@@ -111,7 +111,7 @@ ASSET_V = _asset_version()
 
 def _versioned(name: str) -> HTMLResponse:
     html = open(os.path.join(STATIC, name), encoding="utf-8").read()
-    for a in ("style.css", "render.js", "app.js", "agent.js"):
+    for a in ("style.css", "render.js", "app.js", "agent.js", "motion.js"):
         html = html.replace(f"/static/{a}\"", f"/static/{a}?v={ASSET_V}\"")
     return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
 
