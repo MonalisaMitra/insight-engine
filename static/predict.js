@@ -25,7 +25,7 @@
       const ch = f.change_vs_previous_pct;
       const good = ch === null ? "neutral" : (ch >= 0) === (f.polarity >= 0) ? "good" : "bad";
       const el = document.createElement("article");
-      el.className = "fc-card";
+      el.className = `fc-card ${good} l${changeLevel(ch)}`;
       el.innerHTML = `<div class="fc-top"><b>${esc(f.name)}</b><span class="muted small">${esc(f.table)}</span></div>
         <div class="fc-val"><span class="mvalue">${esc(compact(f.total))}</span>
           ${ch === null ? "" : `<span class="delta-chip ${good}">${ch >= 0 ? "▲" : "▼"} ${Math.abs(ch).toFixed(1)}%</span>`}</div>

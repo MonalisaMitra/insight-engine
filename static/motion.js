@@ -100,7 +100,7 @@
   }
 
   new MutationObserver((muts) => {
-    for (const m of muts) for (const n of m.addedNodes) if (n.nodeType === 1) { watchNumbers(n); stagger(n); }
+    for (const m of muts) for (const n of m.addedNodes) if (n.nodeType === 1) { watchNumbers(n); stagger(n); try { paintTones(n); } catch {} }
   }).observe(document.body, { childList: true, subtree: true });
   watchNumbers(document.body);
 

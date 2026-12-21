@@ -656,7 +656,7 @@ def metrics(grain: str | None = None, compare: str = "prev"):
         if not a:
             continue
         out.append({k: a[k] for k in ("metric", "value_fmt", "delta_fmt", "pct_fmt", "sentiment", "period_label",
-                                      "compare_label", "spark", "headline", "grain", "allowed_grains", "complete")}
+                                      "compare_label", "spark", "headline", "grain", "allowed_grains", "complete", "pct")}
                    | {"top_insight": next((c for c in a["cards"] if c["type"] != "pop"), None)})
     return clean({"metrics": out})
 

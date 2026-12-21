@@ -161,7 +161,7 @@ function metricTile(p, title) {
 }
 function insightCard(c) {
   const el = document.createElement("div");
-  el.className = `icard ${c.sentiment}`;
+  el.className = `icard ${c.sentiment} tone-${c.sentiment === "good" ? "good" : c.sentiment === "bad" ? "bad" : "neutral"}`;
   el.innerHTML = `<div class="tag">${esc(c.label)}</div><div class="ititle">${esc(c.title)}</div><div class="itext">${md(c.text)}</div>`;
   if (c.chart) {
     const box = document.createElement("div");
@@ -314,7 +314,7 @@ function renderBrief(b, opts = {}) {
     <div class="value">${esc(k.value)}</div>${k.context ? `<div class="sub">${esc(k.context)}</div>` : ""}</div>`).join("");
   const findings = (b.findings || []).map((f) => `<div class="finding"><div><span class="impact ${esc(f.impact)}">${esc((f.impact || "").replace(/^./, (c) => c.toUpperCase()))} impact</span></div>
     <div><b>${md(f.title)}</b><p>${md(f.detail)}</p>${f.category ? `<small>${esc(f.category)}</small>` : ""}</div></div>`).join("");
-  const decisions = (b.decisions || []).map((d) => `<div class="decision">
+  const decisions = (b.decisions || []).map((d) => `<div class="decision p-${esc(d.priority || "next")}">
     <div class="when"><span>${esc(PRIORITY[d.priority] || d.priority || "")}</span><span>${esc(d.owner || "")}</span></div>
     <b>${md(d.action)}</b><p>${md(d.why || "")}</p>${d.expected_impact ? `<p class="gain">${md(d.expected_impact)}</p>` : ""}</div>`).join("");
   const models = (b.models || []).map((m) => `<tr><td>${esc(m.purpose)}${m.target ? ` <span class="muted">· ${esc(m.target)}</span>` : ""}</td>
@@ -343,4 +343,82 @@ function renderBrief(b, opts = {}) {
   const nq = $(".nq", el);
   if (nq) (b.next_questions || []).forEach((q) => nq.appendChild(opts.chip ? opts.chip(q) : Object.assign(document.createElement("span"), { className: "chip", textContent: q })));
   return el;
+}
+
+
+/* ------------------------------------------------------------------ colour coding by direction and size of change */
+const LOSS_WORDS = /\b(lose|loses|losing|loss|losses|lost|at risk|unusually low|below (?:their|the) usual|overdue|went quiet|go quiet)\b/i;
+const INVERSE_WORDS = /\b(cost|costs|discount|discounts|expense|expenses|churn|returns?|delays?|defects?|complaints?|cancell?ations?)\b/i;
+const UP_WORDS = /\b(up|grew|grow|growth|increased?|increases|rose|higher|record high|above|gains?|improved?|ahead|beat)\b/i;
+const DOWN_WORDS = /\b(down|fell|falls? (?:by|to)|drop(?:ped|s)?|declined?|declines|decreased?|decreases|lower|below|shrank|shrinking|slow(?:ed|ing)?|behind|missed)\b/i;
+function changeLevel(pct) {
+  const a = Math.abs(Number(pct) || 0) * (Math.abs(pct) <= 1.5 ? 100 : 1);
+  return a >= 20 ? 3 : a >= 8 ? 2 : a > 0 ? 1 : 0;
+}
+function toneOf(text) {
+  const t = plain(text);
+  if (LOSS_WORDS.test(t)) return { tone: "bad", level: 3 };
+  let sign = 0, mag = 8;
+  const m = t.match(/([+\-−▲▼])\s?(\d[\d,]*\.?\d*)\s?%/);
+  if (m) { sign = "+▲".includes(m[1]) ? 1 : -1; mag = parseFloat(m[2].replace(/,/g, "")); }
+  else if (UP_WORDS.test(t) && !DOWN_WORDS.test(t)) sign = 1;
+  else if (DOWN_WORDS.test(t) && !UP_WORDS.test(t)) sign = -1;
+  if (!sign) return { tone: "neutral", level: 0 };
+  if (INVERSE_WORDS.test(t)) sign = -sign;
+  return { tone: sign > 0 ? "good" : "bad", level: mag >= 20 ? 3 : mag >= 8 ? 2 : 1 };
+}
+const SIGNED = /(^|[\s(:,;])([+\-−▲▼]\s?\d[\d,]*(?:\.\d+)?\s?(?:%|[KMB]\b|pts\b|points\b)?)/g;
+/* colour signed numbers inside the text nodes of an element (+ green, − red) */
+function paintNumbers(el) {
+  const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+  const nodes = [];
+  while (walker.nextNode()) if (SIGNED.test(walker.currentNode.nodeValue)) nodes.push(walker.currentNode);
+  nodes.forEach((n) => {
+    if (n.parentElement && n.parentElement.closest(".num-pos, .num-neg, .delta-chip, select, option")) return;
+    const frag = document.createDocumentFragment();
+    let last = 0;
+    const v = n.nodeValue;
+    v.replace(SIGNED, (all, pre, num, idx) => {
+      frag.appendChild(document.createTextNode(v.slice(last, idx) + pre));
+      const sp = document.createElement("span");
+      sp.className = "+▲".includes(num.trim()[0]) ? "num-pos" : "num-neg";
+      sp.textContent = num;
+      frag.appendChild(sp);
+      last = idx + all.length;
+      return all;
+    });
+    frag.appendChild(document.createTextNode(v.slice(last)));
+    n.replaceWith(frag);
+  });
+}
+const TONE_SEL = ".insights li, .summary-box p, .finding, .pred-text, .ai-summary li, .ai-answer li, .trail .tsum, .minsight, .brief ul.plain li";
+const PAINT_SEL = ".insights li, .summary-box p, .itext, .finding p, .pred-text, .ai-summary, .ai-answer, .brief-summary, .decision p, .tsum, .minsight, .kpi .sub, .brief ul.plain li, .fc-card .muted";
+function paintTones(root) {
+  if (!root || root.nodeType !== 1) return;
+  const pick = (sel) => (root.matches(sel) ? [root] : []).concat([...root.querySelectorAll(sel)]);
+  pick(TONE_SEL).forEach((el) => {
+    if (el.dataset.toned) return;
+    el.dataset.toned = "1";
+    const { tone, level } = toneOf(el.textContent);
+    el.classList.add("tone", "tone-" + tone, "lv" + level);
+  });
+  pick(PAINT_SEL).forEach((el) => { if (!el.dataset.painted) { el.dataset.painted = "1"; paintNumbers(el); } });
+}
+
+/* "Needs your attention": the biggest movers across all metrics, coloured by whether the change is good or bad */
+function renderAttention(box, metrics) {
+  if (!box) return;
+  const ms = (metrics || []).filter((m) => m.pct !== null && m.pct !== undefined && isFinite(m.pct))
+    .sort((a, b) => Math.abs(b.pct) - Math.abs(a.pct)).slice(0, 5);
+  if (!ms.length) { box.innerHTML = ""; return; }
+  const bad = ms.filter((m) => m.sentiment === "bad").length;
+  box.innerHTML = `<div class="att-head"><b>Needs your attention</b><span>${bad ? `${bad} metric${bad > 1 ? "s" : ""} moving the wrong way` : "all big movers are positive"} · latest period vs previous</span></div>
+    <div class="att-row">${ms.map((m, i) => `<button type="button" class="att ${esc(m.sentiment)} l${changeLevel(m.pct)}" data-id="${esc(m.metric.id)}" style="--i:${i}">
+      <span class="att-arrow">${m.pct >= 0 ? "▲" : "▼"}</span>
+      <span class="att-body"><b>${esc(m.metric.name)}</b><span class="att-pct">${esc(m.pct_fmt || "")}</span>
+      <small>${esc(m.value_fmt)} · ${esc(m.period_label)}</small></span>
+      ${i === 0 && m.sentiment === "bad" ? '<span class="att-ping" aria-hidden="true"></span>' : ""}</button>`).join("")}</div>`;
+  $$(".att", box).forEach((b) => (b.onclick = () => {
+    if (typeof switchView === "function") { switchView("metrics"); setTimeout(() => window.openMetric && openMetric(b.dataset.id), 300); }
+  }));
 }

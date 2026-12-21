@@ -127,7 +127,8 @@ function switchView(v) {
   if (v === "ask") { loadSources(); refreshWelcomeChips(); }
   if (v === "agent" && window.initAgentView) initAgentView();
   if (v === "predict" && window.initPredictView) initPredictView();
-  $("#dataBtn")?.classList.toggle("active", nav === "connections");
+  $("#dock")?.classList.remove("open");
+  $$("#dockList .dock-btn").forEach((b) => b.classList.toggle("active", v === "wizard" && b.dataset.type === W.type));
 }
 $$("#viewNav button").forEach((b) => (b.onclick = () => switchView(b.dataset.view)));
 document.addEventListener("click", (e) => { const g = e.target.closest("[data-goto]"); if (g) { e.preventDefault(); switchView(g.dataset.goto); } });
@@ -266,6 +267,7 @@ function renderWelcome() {
     <h1>${u && u.name ? `${esc(u.name.split(" ")[0])}, what` : "What"} do you want to know about the business?</h1>
     <p>Ask in plain English across every connected source. Every answer is calculated from your data and comes with what changed, why, and what looks unusual${aiInfo.enabled ? ". Switch on <b>Claude</b> for open-ended questions" : ""}.</p>
     <div class="chips" id="welcomeChips"></div>
+    <section class="attention" id="homeAttention"></section>
     <div class="features">
       <button type="button" class="feature" data-goto="agent"><span class="f-ico"><svg viewBox="0 0 24 24"><path d="M3 13h4l2-6 4 12 3-8 2 2h3"/></svg></span>
         <b>Insights Agent</b><span>Runs nine models on your data and writes a decision brief with actions, owners and expected impact.</span><em>Run an investigation</em></button>
@@ -275,6 +277,17 @@ function renderWelcome() {
         <b>Live metrics</b><span>Every measure tracked against the previous period, with what moved it and anything unusual.</span><em>Open metrics</em></button>
     </div></section>`;
   refreshWelcomeChips();
+  loadHomeAttention();
+}
+let homeAttTries = 0;
+async function loadHomeAttention() {
+  const box = $("#homeAttention");
+  if (!box) return;
+  try {
+    const r = await api("/api/metrics");
+    if (!r.metrics.length && homeAttTries++ < 8) { setTimeout(loadHomeAttention, 2000); return; }   // data still loading
+    renderAttention(box, r.metrics);
+  } catch {}
 }
 async function refreshWelcomeChips() {
   const box = $("#welcomeChips");
@@ -597,9 +610,10 @@ async function loadMetrics() {
   try {
     const { metrics } = await api("/api/metrics?" + q);
     grid.innerHTML = metrics.length ? "" : `<div class="empty">No metrics yet. Connect a table that has a date column and a numeric measure.</div>`;
+    renderAttention($("#metricsAttention"), metrics);
     for (const m of metrics) {
       const el = document.createElement("div");
-      el.className = "mcard";
+      el.className = `mcard ${m.sentiment || "neutral"} l${changeLevel(m.pct)}`;
       el.innerHTML = `<div class="mtable">${esc(m.metric.table)}</div>`;
       const tile = metricTile(m);
       tile.classList.add("bare");
@@ -728,6 +742,7 @@ async function loadSchedules() {
 let multiMode = false;
 const multiSel = new Set();
 async function loadConnections() {
+  renderDock();
   const q = new URLSearchParams();
   if ($("#connSearch").value) q.set("search", $("#connSearch").value);
   if ($("#connType").value) q.set("type", $("#connType").value);
@@ -811,8 +826,9 @@ function resetWizard() {
     objects: [], selected: new Set(), rules: { synonyms: [], calculated: [], filters: [], directions: [], notes: "" }, columns: {}, columnsKey: null,
     name: "", editId: null, useForChat: true, nameTouched: false });
 }
-async function openWizard(editId = null) {
+async function openWizard(editId = null, presetType = null) {
   resetWizard();
+  if (presetType) { const ty = typeById(presetType); Object.assign(W, { type: presetType, tab: ty.group || "apps" }); }
   if (editId) {
     const c = await api(`/api/connections/${editId}`);
     const ty = typeById(c.type);
@@ -1095,6 +1111,29 @@ $("#wizNext").onclick = async () => {
   }
 };
 
+/* ================================================================ connector dock (right side) */
+async function renderDock() {
+  const list = $("#dockList");
+  if (!list || !sourceTypes.length) return;
+  let counts = {};
+  try {
+    const { connections } = await api("/api/connections");
+    connections.forEach((c) => { if (c.kind !== "multi") counts[c.type] = (counts[c.type] || 0) + 1; });
+  } catch {}
+  list.innerHTML = sourceTypes.filter((t) => !t.hidden).map((t, i) => `
+    <button type="button" class="dock-btn${counts[t.id] ? " on" : ""}" data-type="${t.id}" style="--i:${i}" aria-label="Connect ${esc(t.label)}">
+      ${t.logo ? `<img src="${t.logo}" alt="" loading="lazy">` : `<b>${esc(t.badge || t.label.slice(0, 2))}</b>`}
+      ${counts[t.id] ? `<span class="dock-badge">${counts[t.id]}</span>` : ""}
+      <span class="dock-tip">${esc(t.label)}<small>${counts[t.id] ? `${counts[t.id]} connected` : "Not connected · click to add"}</small></span></button>`).join("");
+  $$(".dock-btn", list).forEach((b) => (b.onclick = () => openWizard(null, b.dataset.type)));
+}
+$("#dataBtn").onclick = (e) => {
+  e.stopPropagation();
+  const d = $("#dock"); d.classList.toggle("open");
+  $("#dataBtn").setAttribute("aria-expanded", d.classList.contains("open"));
+};
+document.addEventListener("click", (e) => { if (!e.target.closest("#dock") && !e.target.closest("#dataBtn")) $("#dock")?.classList.remove("open"); });
+
 /* ================================================================ boot */
 async function refreshModel() {
   try { intents = (await api("/api/model")).intents; } catch {}
@@ -1106,6 +1145,7 @@ async function refreshModel() {
   const { types } = await api("/api/source-types");
   sourceTypes = types;
   $("#connType").innerHTML = `<option value="">All source types</option>` + types.filter((t) => !t.hidden).map((t) => `<option value="${t.id}">${esc(t.label)}</option>`).join("") + `<option value="multi">Combined sources</option>`;
+  renderDock();
   askProfile();
   refreshModel();
   initAi();
