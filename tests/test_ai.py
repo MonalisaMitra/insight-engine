@@ -386,3 +386,21 @@ def test_agent_finishes_within_a_minute_even_if_claude_stalls(client, monkeypatc
     j = _wait(client, client.post("/api/agent/run", json={}).json()["job_id"])
     assert j["status"] == "done" and j["result"]["mode"] == "built-in" and "minute" in j["result"]["notice"]
     assert time.time() - t0 < 40
+
+
+def test_slow_model_is_skipped_not_waited_for(client, monkeypatch):
+    """A model that can't finish in time is left out of the brief and keeps computing in the background."""
+    from app.analytics import ml as _ml
+    real = _ml.segments
+
+    def slow_segments(*a, **k):
+        time.sleep(4)
+        return real(*a, **k)
+    monkeypatch.setattr(_ml, "segments", slow_segments)
+    monkeypatch.setattr(agent, "BUDGET", 2)
+    from app.analytics import predict as _p
+    _p._CACHE.clear()
+    t0 = time.time()
+    j = _wait(client, client.post("/api/agent/run", json={}).json()["job_id"])
+    assert j["status"] == "done" and time.time() - t0 < 30
+    assert any(s["state"] == "error" for s in j["steps"]) and "still training" in j["result"]["notice"]

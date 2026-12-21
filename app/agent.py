@@ -190,14 +190,20 @@ class Toolbox:
         self.charts: list[dict] = []
         self.models: list[dict] = []
         self.analyses: list[dict] = []
+        self.pending: list[str] = []
 
-    def call(self, name: str, args: dict) -> dict:
+    def call(self, name: str, args: dict, timeout: float | None = None) -> dict:
         args = dict(args or {})
         if name not in ("list_data", "run_analysis"):
             t = _pick_table(self.catalog, args.get("table"))
             if t is not None:
                 norm = _norm_args(name, t, args)
-                r = predict.cached_call(name, t, lambda: self._run(name, t, norm), **norm)
+                try:
+                    r = predict.cached_call(name, t, lambda: self._run(name, t, norm), timeout=timeout, **norm)
+                except predict.Pending:
+                    self.pending.append(name)
+                    return {"error": "This model is still training on the server; it was skipped to keep the "
+                                     "investigation under a minute and will be ready next time.", "pending": True}
                 self._collect(name, t, r)
                 return r
         return self._run_simple(name, args)
@@ -328,6 +334,9 @@ def _run(jid: str, catalog, run_question, question: str, model: str | None):
                                  if e.status == 408 else f"Claude was unavailable ({e}); this brief was assembled by the built-in models.")
         if brief is None:
             brief = _auto_brief(job, box, question)
+        if box.pending and not brief.get("notice"):
+            brief["notice"] = (f"{len(set(box.pending))} model(s) were still training on the server and were left out to keep "
+                               "this under a minute; run it again shortly for the full brief.")
         brief["models"] = box.models
         brief["charts"] = _dedupe(box.charts)[:4]
         brief["steps"] = [{"label": s["label"], "summary": s["summary"]} for s in job["steps"] if s["state"] == "done"]
@@ -385,9 +394,11 @@ def _claude_loop(job: dict, box: Toolbox, question: str, model: str | None) -> d
         calls += len(uses)
         steps = [_step(job, tu["name"], tu["input"]) for tu in uses]
 
+        tool_time = max(2.0, deadline - time.time() - 24)
+
         def run_one(tu):
             try:
-                return box.call(tu["name"], tu["input"])
+                return box.call(tu["name"], tu["input"], timeout=tool_time)
             except Exception as e:  # noqa: BLE001
                 log.warning("agent tool %s failed: %s", tu["name"], traceback.format_exc())
                 return {"error": f"{type(e).__name__}: {e}"[:300]}
@@ -428,10 +439,11 @@ def _auto_brief(job: dict, box: Toolbox, question: str) -> dict:
     plan += [("growth_breakdown", {"table": t.name}), ("profit_leaks", {"table": t.name}),
              ("predict_customers", {"table": t.name}), ("segment", {"table": t.name}),
              ("detect_anomalies", {"table": t.name, "measure": prof.get("primary_measure")})]
+    end = job["started"] + BUDGET + 2
     for name, args in plan:
         st = _step(job, name, args)
         try:
-            r = box.call(name, args)
+            r = box.call(name, args, timeout=max(0.5, end - time.time()) if time.time() < end else 0.2)
         except Exception as e:  # noqa: BLE001
             r = {"error": str(e)[:200]}
         st.update(state="error" if r.get("error") else "done", summary=_summary_of(r))
@@ -463,7 +475,7 @@ def _auto_brief(job: dict, box: Toolbox, question: str) -> dict:
                 args = {"table": t.name, "target": dr["target"], "lever": drag["feature"], "change": -5 if ml.is_pct_col(drag["feature"], t.df[drag["feature"]]) else -10}
                 st = _step(job, "what_if", args)
                 try:
-                    wi = box.call("what_if", args)
+                    wi = box.call("what_if", args, timeout=max(0.5, end - time.time()) if time.time() < end else 0.2)
                 except Exception as e:  # noqa: BLE001
                     wi = {"error": str(e)[:200]}
                 st.update(state="error" if wi.get("error") else "done", summary=_summary_of(wi))

@@ -588,9 +588,14 @@ def _ptable(table: str | None):
     return sc, t
 
 
+PENDING_MSG = "Still computing on the server (it has a small CPU). This section refreshes itself in a few seconds."
+
+
 def _safe(fn):
     try:
         return clean(fn())
+    except predict.Pending:
+        return {"error": PENDING_MSG, "pending": True}
     except Exception as e:  # noqa: BLE001
         log.warning("prediction failed: %s", traceback.format_exc())
         return {"error": f"Couldn't compute this: {e}"[:300]}
@@ -608,25 +613,25 @@ def predict_tables():
 def predict_forecasts(periods: int = 3):
     sc = connmgr.scoped()
     key = ("fc", periods) + predict.catalog_key(sc)
-    return {"forecasts": _safe(lambda: predict.cached(key, lambda: predict.metric_forecasts(sc, max(1, min(periods, 12)))))}
+    return {"forecasts": _safe(lambda: predict.cached(key, lambda: predict.metric_forecasts(sc, max(1, min(periods, 12))), timeout=40))}
 
 
 @app.get("/api/predict/customers")
 def predict_customers(table: str | None = None):
     _, t = _ptable(table)
-    return _safe(lambda: predict.cached_call("predict_customers", t, lambda: predict.customer_outlook(t)))
+    return _safe(lambda: predict.cached_call("predict_customers", t, lambda: predict.customer_outlook(t), timeout=40))
 
 
 @app.get("/api/predict/growth")
 def predict_growth(table: str | None = None):
     _, t = _ptable(table)
-    return _safe(lambda: predict.cached_call("growth_breakdown", t, lambda: predict.growth_breakdown(t)))
+    return _safe(lambda: predict.cached_call("growth_breakdown", t, lambda: predict.growth_breakdown(t), timeout=40))
 
 
 @app.get("/api/predict/leaks")
 def predict_leaks(table: str | None = None):
     _, t = _ptable(table)
-    return _safe(lambda: predict.cached_call("profit_leaks", t, lambda: predict.profit_leaks(t)))
+    return _safe(lambda: predict.cached_call("profit_leaks", t, lambda: predict.profit_leaks(t), timeout=40))
 
 
 @app.get("/api/predict/whatif")
@@ -645,7 +650,9 @@ class WhatIfReq(BaseModel):
 @app.post("/api/predict/whatif")
 def predict_whatif(r: WhatIfReq):
     _, t = _ptable(r.table)
-    return _safe(lambda: predict.what_if(t, r.target, r.lever, max(-90.0, min(r.change, 200.0))))
+    ch = max(-90.0, min(r.change, 200.0))
+    return _safe(lambda: predict.cached_call("what_if", t, lambda: predict.what_if(t, r.target, r.lever, ch), timeout=40,
+                                             target=r.target, lever=r.lever, change=ch))
 
 
 # ================================================================== pulse-style metrics

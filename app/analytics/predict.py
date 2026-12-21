@@ -33,29 +33,64 @@ PROFIT = re.compile(r"profit|margin|contribution|ebit|net", re.I)
 DISCOUNT = re.compile(r"discount|rebate|markdown", re.I)
 
 
-def cached(key: tuple, fn):
+from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as _Timeout  # noqa: E402
+
+_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="models")
+_INFLIGHT: dict = {}
+
+
+class Pending(Exception):
+    """The model is still computing; its result will be cached when it finishes."""
+
+
+def cached(key: tuple, fn, timeout: float | None = None):
+    """Cached result for `key`. With `timeout`, waits at most that long and raises Pending otherwise; the work
+    carries on in the background and fills the cache, so the next request is instant. One computation per key."""
     now = time.time()
     with _LOCK:
         hit = _CACHE.get(key)
         if hit and now - hit[0] < TTL:
             return hit[1]
-    val = fn()
-    with _LOCK:
-        _CACHE[key] = (time.time(), val)
-        if len(_CACHE) > 200:
-            for k, _ in sorted(_CACHE.items(), key=lambda kv: kv[1][0])[:50]:
-                _CACHE.pop(k, None)
-    return val
+        fut = _INFLIGHT.get(key)
+        if fut is None:
+            fut = Future()
+            _INFLIGHT[key] = fut
+            owner = True
+        else:
+            owner = False
+    if owner:
+        def work():
+            try:
+                val = fn()
+                with _LOCK:
+                    _CACHE[key] = (time.time(), val)
+                    if len(_CACHE) > 300:
+                        for k, _ in sorted(_CACHE.items(), key=lambda kv: kv[1][0])[:60]:
+                            _CACHE.pop(k, None)
+                fut.set_result(val)
+            except BaseException as e:  # noqa: BLE001
+                fut.set_exception(e)
+            finally:
+                with _LOCK:
+                    _INFLIGHT.pop(key, None)
+        if timeout is None:
+            work()
+        else:
+            _POOL.submit(work)
+    try:
+        return fut.result(timeout=timeout)
+    except _Timeout:
+        raise Pending(key[0]) from None
 
 
 def tkey(table) -> tuple:
     return (table.name, len(table.df), table.df.shape[1], id(table.df))
 
 
-def cached_call(name: str, table, fn, **args):
+def cached_call(name: str, table, fn, timeout: float | None = None, **args):
     """Shared cache for the Predict page, the agent and the start-up warm-up."""
     key = (name,) + tkey(table) + tuple(sorted((k, v) for k, v in args.items() if v not in (None, "")))
-    return cached(key, fn)
+    return cached(key, fn, timeout)
 
 
 def catalog_key(catalog) -> tuple:

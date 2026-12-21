@@ -6,6 +6,8 @@
   const qs = () => (table ? "?table=" + encodeURIComponent(table) : "");
   const pretty = (s) => String(s || "").replace(/_/g, " ");
   const errBox = (msg) => `<div class="pred-empty">${esc(msg)}</div>`;
+  /* a section still computing on the server: show a note and try again shortly */
+  const retryLater = (fn, r) => { if (r && r.pending) { setTimeout(fn, 15000); return true; } return false; };
 
   function qualityBadge(q, extra) {
     return q ? `<span class="qual-pill ${esc(q)}" title="${esc(extra || "")}">${esc(q.replace(/^./, (c) => c.toUpperCase()))} accuracy</span>` : "";
@@ -18,7 +20,7 @@
     let r;
     try { r = await api("/api/predict/forecasts?periods=3"); } catch (e) { grid.innerHTML = errBox(e.message); return; }
     const list = Array.isArray(r.forecasts) ? r.forecasts : [];
-    if (!list.length) { grid.innerHTML = errBox(r.forecasts?.error || "No metric has enough history to forecast yet."); return; }
+    if (!list.length) { grid.innerHTML = errBox(r.forecasts?.error || "No metric has enough history to forecast yet."); retryLater(loadForecasts, r.forecasts); return; }
     $("#fcMeta").textContent = `Next 3 ${list[0].grain === "M" ? "months" : list[0].grain === "W" ? "weeks" : "days"} · models chosen by backtest`;
     grid.innerHTML = "";
     list.forEach((f) => {
@@ -45,7 +47,7 @@
     body.innerHTML = skel(60) + skel(200);
     let r;
     try { r = await api("/api/predict/customers" + qs()); } catch (e) { body.innerHTML = errBox(e.message); return; }
-    if (r.error) { body.innerHTML = errBox(r.error); $("#custMeta").textContent = ""; return; }
+    if (r.error) { body.innerHTML = errBox(r.error); $("#custMeta").textContent = ""; retryLater(loadCustomers, r); return; }
     const m = r.models[r.models.length - 1] || {};
     $("#custMeta").textContent = `as of ${r.as_of} · ${r.customers} ${r.entity_noun}`;
     const max = Math.max(1, ...r.top_at_risk.map((x) => Math.max(x.last_window_value, x.compare_value)));
@@ -90,7 +92,7 @@
         box.classList.add("busy");
         try {
           const r = await post("/api/predict/whatif", { table: table || null, target: $("#wiTarget").value, lever: $("#wiLever").value, change: ch });
-          if (r.error) { box.innerHTML = errBox(r.error); return; }
+          if (r.error) { box.innerHTML = errBox(r.error); if (r.pending) setTimeout(run, 15000); return; }
           const up = r.delta >= 0;
           box.innerHTML = `<div class="wi-big ${up ? "good" : "bad"}"><span class="wi-delta" data-to="${r.delta}">${up ? "+" : ""}${esc(compact(r.delta))}</span>
               <span class="wi-pct">${r.delta_pct !== null ? `${up ? "+" : ""}${r.delta_pct}%` : ""}</span></div>
@@ -113,7 +115,7 @@
     body.innerHTML = skel(240);
     let r;
     try { r = await api("/api/predict/growth" + qs()); } catch (e) { body.innerHTML = errBox(e.message); return; }
-    if (r.error) { body.innerHTML = errBox(r.error); return; }
+    if (r.error) { body.innerHTML = errBox(r.error); retryLater(loadGrowth, r); return; }
     $("#grMeta").textContent = r.period;
     const c = r.comparisons[0];
     body.innerHTML = `<p class="pred-text">${md(r.findings[0] || "")}</p><div class="chart-slot"></div>
@@ -129,7 +131,7 @@
     body.innerHTML = skel(240);
     let r;
     try { r = await api("/api/predict/leaks" + qs()); } catch (e) { body.innerHTML = errBox(e.message); return; }
-    if (r.error) { body.innerHTML = errBox(r.error); return; }
+    if (r.error) { body.innerHTML = errBox(r.error); retryLater(loadLeaks, r); return; }
     const worst = Math.max(1, ...r.segments.map((s) => -s.loss));
     body.innerHTML = `<div class="kpis tight"><div class="kpi bad"><div class="label">Lost on loss-making records</div><div class="value">${esc(compact(-r.loss_from_losing_records))}</div>
         <div class="sub">${r.losing_share_pct}% of records</div></div>
