@@ -111,7 +111,7 @@ def test_trend_mentions_spike_and_is_robust(client):
     r = ask(client, "monthly revenue trend", sid="tr1", table="spiky_sales")
     assert "trending up" in r["headline"]
     assert any("one-off day on 09 Sep 2025" in i.replace("**", "") for i in r["insights"])
-    assert any("+2.0%" in i for i in r["insights"])   # the growth planted in the data
+    assert any("{{good:up about 2.0% a month}}" in i for i in r["insights"])   # the growth planted in the data
 
 
 def test_pulse_underlying_change_and_pace(client):

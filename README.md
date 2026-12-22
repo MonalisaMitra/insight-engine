@@ -117,9 +117,17 @@ API: `GET /api/predict/forecasts`, `/api/predict/customers`, `/api/predict/growt
 
 ## Accounts, roles and sharing
 
-Until an admin exists the app is open to anyone with the link. To secure it, open **Admin** and enter the one-time
-**setup code**, which the server prints at start-up (Render → your service → Logs, search for "setup code"; or set
-`IE_ADMIN_SETUP_CODE` yourself). After that everyone signs in.
+Until an admin exists the app is open to anyone with the link. To secure it, open **Admin → Secure this workspace**:
+
+1. Enter the first admin's name and e-mail and click **Generate setup code**. The app creates a fresh 8-digit code that
+   works once, expires after 15 minutes and allows 5 tries. It is e-mailed if the address is listed in `IE_ADMIN_EMAILS`
+   and `SMTP_*` is set; otherwise it is written to the server log (Render → your service → Logs, search for "SETUP CODE").
+   Either way only someone who runs the deployment can read it.
+2. Enter the code. The admin gets a one-time link, creates their own password, and from then on everyone signs in.
+
+Security: passwords need 12+ characters with mixed case and a number and may not be common ones; they are hashed with
+scrypt (older hashes are upgraded at the next sign-in). Sign-in locks an e-mail for 15 minutes after repeated misses,
+writes from other websites are refused, and the app sends standard security headers.
 
 - **Roles**: Admin (everything plus the admin panel), Editor (manage connections and schedules), Viewer (ask and analyse only).
 - **Data access**: each person sees all connections or only the ones ticked under Admin → Data access.
@@ -165,6 +173,7 @@ The image contains no secrets. Pass keys at run time.
 | `DATABASE_URL` | Where connections, library, schedules and share links are stored. The default is SQLite in `data/`. **Set a Postgres URL in production**: on Render's free plan the disk is wiped whenever the service sleeps or redeploys. |
 | `IE_SECRET_KEY` | Encrypts saved credentials. Keep it stable, or saved passwords can't be decrypted. |
 | `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_FROM` | Turns on e-mail for *Send on a schedule*. |
+| `IE_ADMIN_EMAILS` | Owner addresses or `@domains` (comma-separated). Only these can set up the first admin, and setup codes are e-mailed to them. |
 | `IE_PUBLIC_URL` | Link to the app included in scheduled e-mails. |
 | `IE_ROW_LIMIT` | Max rows loaded per table (default 200,000). |
 | `IE_LOAD_DEMO` | `1` registers the demo database on first start. |

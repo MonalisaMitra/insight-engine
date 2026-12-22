@@ -25,6 +25,7 @@ Environment variables
 from __future__ import annotations
 
 import contextvars
+import hashlib
 import json
 import logging
 import os
@@ -32,6 +33,9 @@ import re
 import time
 
 import httpx
+import numpy as np
+
+from .analytics.common import strip_marks
 
 try:  # local development: read .env (on a host, set real environment variables)
     from dotenv import load_dotenv
@@ -453,11 +457,19 @@ def schema_context(catalog, max_tables: int = 12, max_values: int = 8) -> str:
 
 def answer_facts(res: dict, max_rows: int = 15) -> dict:
     """The parts of an engine answer worth showing to the model (already-computed numbers only)."""
-    strip = lambda s: re.sub(r"[*▲▼■]", "", str(s or ""))  # noqa: E731
+    strip = lambda s: re.sub(r"[*▲▼■]", "", strip_marks(s))  # noqa: E731
     facts = {"headline": strip(res.get("headline")),
              "kpis": [{k: v for k, v in kp.items() if k in ("label", "value", "delta", "sub")} for kp in (res.get("kpis") or [])][:8],
              "insights": [strip(i) for i in (res.get("insights") or [])][:10]}
     p = res.get("pulse") or {}
+    hib = res.get("higher_is_better")
+    if hib is None and (p.get("metric") or {}).get("polarity") is not None:
+        hib = p["metric"]["polarity"] > 0
+    if hib is not None:
+        facts["higher_is_better"] = bool(hib)
+    caps = [strip(c.get("caption")) for c in (res.get("charts") or []) if c.get("caption")]
+    if caps:
+        facts["chart_readings"] = caps[:4]
     if p:
         facts["pulse"] = {"metric": (p.get("metric") or {}).get("name"), "value": p.get("value_fmt"),
                           "change": p.get("delta_fmt"), "change_pct": p.get("pct_fmt"), "period": p.get("period_label"),
@@ -475,7 +487,12 @@ SUMMARY_SYSTEM = (
     "Use ONLY numbers that appear in the facts, copied exactly; never invent, estimate or recompute. "
     "No filler, no hedging, no adjectives like 'impressive' or 'robust', no restating the question. "
     "Lead with the metric, the direction and the size of the change. Name the segment, period and value. "
-    "Each insight is one finding, not a paragraph. Call submit_insight once.")
+    "Each insight is one finding, not a paragraph. "
+    "Write changes in plain words a non-analyst understands: 'up 12.3%', 'down 4.0%', 'about 2 in every 5', never '+12.3%' or 'Δ'. "
+    "Mark every change or comparison figure by what it means for the business: {{good:up 12.3%}} for good news, "
+    "{{bad:down 4.0%}} for bad news (when higher_is_better is false, a rise is bad: {{bad:up 8.1%}}). "
+    "Put other key figures in **bold**. Use each mark only around the figure, never around a whole sentence. "
+    "Call submit_insight once.")
 
 INSIGHT_TOOL = {
     "name": "submit_insight",
@@ -488,7 +505,7 @@ INSIGHT_TOOL = {
                 "type": {"type": "string", "enum": ["trend", "driver", "detractor", "outlier", "forecast", "concentration", "risk"]},
                 "title": {"type": "string", "description": "At most 8 words, e.g. 'Online drove most of the increase'."},
                 "detail": {"type": "string", "description": "At most 28 words with the exact figures."},
-                "value": {"type": "string", "description": "The single key figure, e.g. '+129.7K' or '42.9%'."},
+                "value": {"type": "string", "description": "The single key figure, plain text without marks, e.g. 'up 129.7K' or '42.9%'."},
                 "sentiment": {"type": "string", "enum": ["good", "bad", "neutral"],
                               "description": "Good or bad for the business (a cost or discount rising is bad)."}}}},
         "actions": {"type": "array", "maxItems": 3, "items": {"type": "string"},
@@ -535,6 +552,93 @@ def _salvage(text: str) -> dict:
     return out
 
 
+# ------------------------------------------------------------------ accuracy check
+_NUM = re.compile(r"(?<![\w.])[-+−]?\d[\d,]*(?:\.\d+)?\s?(?:%|[KMB]\b|pts\b)?")
+_SCALE = {"K": 1e3, "M": 1e6, "B": 1e9}
+
+
+def _num_tokens(text: str) -> list[tuple[float, int, str]]:
+    """(value, decimals, unit) for each figure in a text; unit is '%', 'K', 'M', 'B', 'pts' or ''."""
+    out = []
+    for tok in _NUM.findall(strip_marks(text)):
+        t = tok.replace(",", "").replace("−", "-").replace(" ", "").lstrip("+")
+        unit = next((u for u in ("pts", "%", "K", "M", "B") if t.endswith(u)), "")
+        core = t[: len(t) - len(unit)] if unit else t
+        try:
+            v = float(core)
+        except ValueError:
+            continue
+        out.append((abs(v), len(core.split(".")[1]) if "." in core else 0, unit))
+    return out
+
+
+def _fact_values(facts) -> list[float]:
+    """Every number the facts contain, in the scales a writer might quote it in."""
+    vals = set()
+
+    def add(v: float):
+        v = abs(v)
+        vals.update({v, v * 100, v / 1e3, v / 1e6, v / 1e9})
+
+    def walk(x):
+        if isinstance(x, bool) or x is None:
+            return
+        if isinstance(x, (int, float)):
+            if np.isfinite(x):
+                add(float(x))
+        elif isinstance(x, str):
+            for v, _, unit in _num_tokens(x):
+                add(v * _SCALE.get(unit, 1))
+                vals.add(v)
+                if unit in ("%", "pts"):
+                    vals.add(v / 100)
+        elif isinstance(x, dict):
+            for y in x.values():
+                walk(y)
+        elif isinstance(x, (list, tuple)):
+            for y in x:
+                walk(y)
+    walk(facts)
+    return sorted(vals)
+
+
+def _supported(text: str, known: list[float]) -> bool:
+    """True when every figure in the text is a number from the facts (allowing the writer's rounding)."""
+    import bisect
+    for v, dec, unit in _num_tokens(text):
+        if dec == 0 and v <= 12 and unit == "":          # counts like 'top 3', '2 in every 5', months
+            continue
+        if unit == "" and dec == 0 and 1900 <= v <= 2100:  # years
+            continue
+        tol = max(0.5 * 10 ** -dec, abs(v) * 0.002)       # what rounding to the written precision allows
+        i = bisect.bisect_left(known, v - tol)
+        if not (i < len(known) and known[i] <= v + tol):
+            return False
+    return True
+
+
+def check_insight(data: dict, facts: dict, question: str = "", fallback_headline: str = "") -> dict:
+    """Removes statements whose figures are not in the computed facts, so a misread or invented number never shows."""
+    known = _fact_values([facts, question])
+    removed = 0
+    if data.get("summary") and not _supported(data["summary"], known):
+        removed += 1
+        data["summary"] = fallback_headline or ""
+    keep = []
+    for p in data.get("insights") or []:
+        if all(_supported(p.get(k, ""), known) for k in ("title", "detail", "value")):
+            keep.append(p)
+        else:
+            removed += 1
+    data["insights"] = keep
+    for key in ("recommendations", "risks", "next_questions"):
+        ok = [x for x in data.get(key) or [] if _supported(x, known)]
+        removed += len(data.get(key) or []) - len(ok)
+        data[key] = ok
+    data["checked"] = {"removed": removed}
+    return data
+
+
 def business_insight(question: str, res: dict, model: str | None = None) -> dict:
     facts = answer_facts(res)
     msg = chat([{"role": "user", "content": f"Question: {question}\n\nFacts (JSON):\n{json.dumps(facts, default=str)[:9000]}"}],
@@ -542,10 +646,80 @@ def business_insight(question: str, res: dict, model: str | None = None) -> dict
                tools=[INSIGHT_TOOL], tool_choice={"type": "tool", "name": "submit_insight"}, deadline=time.time() + 45)
     use = next((u for u in msg["tool_uses"] if u["name"] == "submit_insight"), None)
     data = _normalise_insight(use["input"] if use else _salvage(msg["text"]))
+    data = check_insight(data, facts, question, fallback_headline=str(res.get("headline") or ""))
     if not data["summary"]:
         data["summary"] = "Claude couldn't summarise this result. The figures above are complete."
     data["model"] = msg["_model"]
     return data
+
+
+# ------------------------------------------------------------------ translation (Bengali, Hindi)
+LANGS = {"bn": "Bengali (Bangla)", "hi": "Hindi"}
+TRANSLATE_SYSTEM = (
+    "You translate business-analytics insights from English into {lang} for business people in India. "
+    "Write natural, simple, everyday {lang} that a shop owner or manager reads easily, not a literal word-for-word rendering. "
+    "Keep every number exactly as written, in Western digits (0-9), with its unit: 12.3%, 690.2K, 4.97M, 2,378. "
+    "Never convert, round, recompute or drop a number, and never write numbers in words. "
+    "Keep names from the data (products, regions, channels, columns, people) as they are in English. "
+    "Keep the markers: {{good:...}} and {{bad:...}} wrap the same figure-and-direction phrase in the translation "
+    "(e.g. {{good:up 12.3%}} becomes the {lang} for 'up 12.3%' inside {{good:...}}), and **...** wraps the same item. "
+    "Return one translation per input, in the same order. Call submit_translation once.")
+TRANSLATE_TOOL = {
+    "name": "submit_translation", "description": "Submit the translations, one per input text, same order.",
+    "input_schema": {"type": "object", "required": ["translations"],
+                     "properties": {"translations": {"type": "array", "items": {"type": "string"}}}},
+}
+_TCACHE: dict[str, str] = {}
+
+
+def _figures(text: str) -> list[float]:
+    return sorted(round(v, 6) for v, _, _ in _num_tokens(text))
+
+
+def _faithful(src: str, out: str) -> bool:
+    """A translation keeps every figure of the original and the same good/bad marks."""
+    marks = lambda t: sorted(re.findall(r"\{\{(good|bad):", t or ""))  # noqa: E731
+    return bool(out and out.strip()) and _figures(src) == _figures(out) and marks(src) == marks(out)
+
+
+def translate(texts: list[str], lang: str, model: str | None = None) -> dict:
+    """Translates insight texts, keeping figures and colour marks; any text that loses a figure stays in English."""
+    if lang not in LANGS:
+        raise ValueError("Choose Bengali (bn) or Hindi (hi).")
+    key = lambda t: f"{lang}:{hashlib.sha256(t.encode()).hexdigest()}"  # noqa: E731
+    out = [_TCACHE.get(key(t)) if t.strip() else t for t in texts]
+    todo = [i for i, t in enumerate(out) if t is None]
+    kept_english, used = 0, None
+    for attempt in range(2):                                  # a second try for anything that lost a figure
+        if not todo:
+            break
+        nxt = []
+        for start in range(0, len(todo), 40):
+            idx = todo[start:start + 40]
+            batch = [texts[i] for i in idx]
+            msg = chat([{"role": "user", "content": json.dumps({"texts": batch}, ensure_ascii=False)}],
+                       system=TRANSLATE_SYSTEM.replace("{lang}", LANGS[lang]), task="fast", model=model,
+                       max_tokens=min(8000, 400 + sum(len(t) for t in batch) * 3), timeout=60,
+                       tools=[TRANSLATE_TOOL], tool_choice={"type": "tool", "name": "submit_translation"},
+                       deadline=time.time() + 70)
+            used = msg["_model"]
+            use = next((u for u in msg["tool_uses"] if u["name"] == "submit_translation"), None)
+            got = (use or {}).get("input", {}).get("translations") or []
+            for j, i in enumerate(idx):
+                t = str(got[j]) if j < len(got) else ""
+                if _faithful(texts[i], t):
+                    out[i] = t
+                    _TCACHE[key(texts[i])] = t
+                else:
+                    nxt.append(i)
+        todo = nxt
+    for i in todo:                                            # never show a translation with a changed number
+        out[i] = texts[i]
+        kept_english += 1
+    if len(_TCACHE) > 20000:
+        for k in list(_TCACHE)[:5000]:
+            _TCACHE.pop(k, None)
+    return {"texts": out, "lang": lang, "kept_english": kept_english, "model": used}
 
 
 def summarize(question: str, res: dict) -> str:

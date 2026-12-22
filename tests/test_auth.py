@@ -15,6 +15,26 @@ from app.main import app  # noqa: E402
 PW = "Testing-pass-123"   # test-only password for this local test workspace
 
 
+def _code(c, email, name=""):
+    """Asks the app for a setup code, catching the code it generates (normally e-mailed or written to the log)."""
+    got, orig = {}, auth.new_setup_code
+
+    def grab(*a, **k):
+        got["code"] = orig(*a, **k)
+        return got["code"]
+    auth.new_setup_code = grab
+    try:
+        r = c.post("/api/auth/setup/code", json={"email": email, "name": name})
+    finally:
+        auth.new_setup_code = orig
+    assert r.status_code == 200, r.text
+    return got["code"]
+
+
+def _setup(c, email, name=""):
+    return c.post("/api/auth/setup", json={"code": _code(c, email, name), "email": email, "name": name})
+
+
 def _wipe():
     with store.engine.begin() as cx:
         for t in (auth.users, auth.sessions, auth.inbox, auth.audit, auth.settings):
@@ -34,8 +54,10 @@ def ws():
                 break
             time.sleep(0.25)
         demo = cs[0]["id"]
-        r = admin.post("/api/auth/setup", json={"code": auth.SETUP_CODE, "email": "Admin@Example.com", "name": "Ada", "password": PW})
+        r = _setup(admin, "Admin@Example.com", "Ada")
         assert r.status_code == 200, r.text
+        tok = r.json()["invite_url"].split("invite=")[1]
+        assert admin.post("/api/auth/accept", json={"token": tok, "password": PW}).status_code == 200
         people = {}
         for role in ("editor", "viewer"):
             inv = admin.post("/api/admin/users", json={"email": f"{role}@example.com", "name": role.title(), "role": role,
@@ -56,10 +78,37 @@ def test_open_mode_until_first_admin():
         me = c.get("/api/auth/me").json()
         assert me["enabled"] is False and me["setup_needed"] is True and me["can"]["edit"] is True
         assert c.get("/api/library").status_code == 200
-        bad = c.post("/api/auth/setup", json={"code": "nope", "email": "a@b.co", "password": PW})
+        bad = c.post("/api/auth/setup", json={"code": "nope", "email": "a@b.co"})
         assert bad.status_code == 403
-        weak = c.post("/api/auth/setup", json={"code": auth.SETUP_CODE, "email": "a@b.co", "password": "short"})
-        assert weak.status_code == 400
+    _wipe()
+
+
+def test_setup_names_admin_who_sets_own_password():
+    _wipe()
+    with TestClient(app) as c:
+        r = _setup(c, "first@example.com", "First")
+        assert r.status_code == 200, r.text
+        assert r.json()["user"]["status"] == "invited" and "ie_session" not in r.cookies
+        old_tok = r.json()["invite_url"].split("invite=")[1]
+        me = c.get("/api/auth/me").json()          # still open until the admin creates a password
+        assert me["enabled"] is False and me["pending_admin"]["email"] == "first@example.com"
+        assert c.post("/api/auth/login", json={"email": "first@example.com", "password": PW}).status_code == 401
+        # running setup again (lost link) replaces the pending admin and invalidates the old link
+        r = _setup(c, "boss@example.com", "Boss")
+        assert r.status_code == 200
+        assert c.get(f"/api/auth/invite/{old_tok}").status_code == 404
+        tok = r.json()["invite_url"].split("invite=")[1]
+        assert c.get(f"/api/auth/invite/{tok}").json()["role"] == "admin"
+        assert c.post("/api/auth/accept", json={"token": tok, "password": "short"}).status_code == 400
+        ok = c.post("/api/auth/accept", json={"token": tok, "password": PW})
+        assert ok.status_code == 200 and "ie_session" in ok.cookies
+        me = c.get("/api/auth/me").json()
+        assert me["enabled"] is True and me["user"]["role"] == "admin" and me["pending_admin"] is None
+        assert c.post("/api/auth/setup", json={"code": "12345678", "email": "x@example.com", "name": "X"}).status_code == 400
+        assert c.post("/api/auth/setup/code", json={"email": "x@example.com"}).status_code == 400
+        anon = TestClient(app)
+        assert anon.post("/api/auth/login", json={"email": "boss@example.com", "password": PW}).status_code == 200
+        assert [u["email"] for u in c.get("/api/admin/users").json()["users"]] == ["boss@example.com"]
     _wipe()
 
 

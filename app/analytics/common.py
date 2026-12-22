@@ -1,6 +1,7 @@
 """Shared helpers: number formatting, filtering, time grains, result container."""
 from __future__ import annotations
 
+import contextvars
 import re
 from dataclasses import dataclass, field
 
@@ -12,6 +13,11 @@ AGG_LABEL = {"sum": "Total", "mean": "Average", "median": "Median", "max": "Max"
 GRAIN_RULE = {"D": "D", "W": "W-MON", "M": "MS", "Q": "QS", "Y": "YS"}
 GRAIN_NAME = {"D": "day", "W": "week", "M": "month", "Q": "quarter", "Y": "year"}
 PCT_PAT = re.compile(r"(rate|pct|percent|ratio|share|discount|margin %|conversion)", re.I)
+# measures where a fall is good news (a cost or a churn rate going down)
+LOWER_BETTER = re.compile(r"(cost|expense|discount|churn|return|refund|complaint|defect|delay|cancel|lead.?time|"
+                          r"days.?to|bounce|error|loss|debt|overdue|backlog|attrition)", re.I)
+# +1 when higher is better for the measure being analysed, -1 when lower is better (set per analysis)
+POLARITY: contextvars.ContextVar[int] = contextvars.ContextVar("polarity", default=1)
 
 
 @dataclass
@@ -67,11 +73,123 @@ def plural_unit(n: int, unit: str) -> str:
     return f"{n} {unit}" if n == 1 else f"{n} {unit}s"
 
 
-def fmt_change(p: float | None) -> str:
-    if p is None:
+def polarity_of(measure: str | None, table=None) -> int:
+    """+1 if a rise in this measure is good for the business, -1 if a fall is (the connection's rules win)."""
+    dirs = getattr(table, "directions", None) or {}
+    if measure and measure in dirs:
+        return dirs[measure]
+    return -1 if measure and LOWER_BETTER.search(str(measure)) else 1
+
+
+def sentiment(change: float | None, polarity: int | None = None) -> str:
+    """good / bad / neutral for a change, given whether higher is better."""
+    if change is None or not np.isfinite(change) or abs(change) < 1e-12:
+        return "neutral"
+    return "good" if change * (polarity if polarity is not None else POLARITY.get()) > 0 else "bad"
+
+
+def tone(text, sent: str) -> str:
+    """Mark a figure for display: {{good:...}} green bold, {{bad:...}} red bold, anything else plain bold.
+    The front end, e-mails and exports all understand this mark; strip_marks removes it for plain text."""
+    return f"{{{{{sent}:{text}}}}}" if sent in ("good", "bad") else f"**{text}**"
+
+
+MARK = re.compile(r"\{\{(good|bad):(.+?)\}\}")
+
+
+def strip_marks(s) -> str:
+    return MARK.sub(r"\2", str(s or "")).replace("**", "")
+
+
+def change_words(p: float | None, polarity: int | None = None, mark: bool = True) -> str:
+    """A change in plain words, e.g. 'up 12.3%' / 'down 4.0%' / 'unchanged', coloured by whether it is good news."""
+    if p is None or not np.isfinite(p):
         return "n/a"
-    arrow = "▲" if p > 0 else ("▼" if p < 0 else "■")
-    return f"{arrow} {abs(p) * 100:.1f}%"
+    if abs(p) < 0.0005:
+        return "unchanged"
+    txt = f"{'up' if p > 0 else 'down'} {abs(p) * 100:.1f}%"
+    return tone(txt, sentiment(p, polarity)) if mark else txt
+
+
+def in_every(share: float) -> str:
+    """A share in everyday words: 0.42 -> 'about 2 in every 5', 0.97 -> 'almost all of it'."""
+    if share is None or not np.isfinite(share) or share <= 0:
+        return "none of it"
+    if share >= 0.95:
+        return "almost all of it"
+    if share < 0.05:
+        return "a very small part"
+    def rank(nd):                                   # simplest fraction within 3 points, else the closest one
+        err = abs(nd[0] / nd[1] - share)
+        return (0, nd[1]) if err <= 0.03 else (1, err)
+    best = min(((round(share * d), d) for d in (2, 3, 4, 5, 10) if round(share * d) >= 1), key=rank)
+    n, d = best
+    return f"about {n} in every {d}"
+
+
+def pts_words(d: float | None, polarity: int | None = None, mark: bool = True) -> str:
+    """A change in a rate (8.2% -> 8.8%) in percentage points, which is how people read rates."""
+    if d is None or not np.isfinite(d):
+        return "n/a"
+    if abs(d) < 0.0005:
+        return "unchanged"
+    txt = f"{'up' if d > 0 else 'down'} {abs(d) * 100:.1f} percentage points"
+    return tone(txt, sentiment(d, polarity)) if mark else txt
+
+
+def times_words(p: float | None) -> str:
+    """Large % changes in everyday words: +124% -> ' (about 2.2 times)', -60% -> ' (less than half)'."""
+    if p is None or not np.isfinite(p):
+        return ""
+    if p >= 0.9:
+        return f" (about {1 + p:.1f} times)"
+    if p <= -0.5:
+        return " (less than half)" if p < -0.5 else " (half)"
+    return ""
+
+
+def fmt_change(p: float | None, polarity: int | None = None, mark: bool = True) -> str:
+    """A % change for a sentence: 'up 12.3%', green or red by whether it is good for the measure analysed."""
+    return change_words(p, polarity, mark)
+
+
+def chart_caption(spec: dict, polarity: int | None = None) -> str:
+    """One plain sentence that reads the chart for you, computed from the numbers it plots."""
+    pf = spec.get("format") == "percent"
+    labels = [str(x) for x in spec.get("labels") or []]
+    series = [x for x in spec.get("series") or [] if not x.get("style")]
+    if not labels or not series or spec.get("type") not in ("bar", "hbar", "line"):
+        return ""
+    sr = series[0]
+    pts = [(lab, float(v)) for lab, v in zip(labels, sr.get("data") or []) if v is not None and np.isfinite(float(v))]
+    if len(pts) < 2:
+        return ""
+    name = sr.get("name") or "The value"
+    if spec["type"] == "line":
+        (l0, v0), (l1, v1) = pts[0], pts[-1]
+        hi = max(pts, key=lambda t: t[1])
+        if pf:
+            d = v1 - v0
+            move = ("stayed the same" if abs(d) < 0.0005 else
+                    tone(f"{'rose' if d > 0 else 'fell'} {abs(d) * 100:.1f} percentage points", sentiment(d, polarity)))
+            txt = f"{name} {move}, from {fmt(v0, pf)} in {l0} to {fmt(v1, pf)} in {l1}"
+        else:
+            ch = pct(v1, v0)
+            txt = (f"{name} went from {fmt(v0)} in {l0} to **{fmt(v1)}** in {l1}"
+                   + (f", {change_words(ch, polarity)} overall{times_words(ch)}" if ch is not None else ""))
+        if hi[0] not in (l0, l1):
+            txt += f"; the peak was {fmt(hi[1], pf)} in {hi[0]}"
+        return txt + "."
+    ranked = sorted(pts, key=lambda t: -t[1])
+    (top, tv), (low, lv) = ranked[0], ranked[-1]
+    txt = f"**{top}** is highest at **{fmt(tv, pf)}**"
+    tot = sum(v for _, v in pts)
+    if not pf and all(v >= 0 for _, v in pts) and tot > 0 and len(pts) >= 3:
+        txt += f" ({tv / tot:.0%} of the {len(pts)} shown, {in_every(tv / tot)})"
+    txt += f"; **{low}** is lowest at {fmt(lv, pf)}"
+    if not pf and lv > 0 and tv / lv >= 2:
+        txt += f", so {top} is about **{tv / lv:.1f} times** {low}"
+    return txt + "."
 
 
 def measure_label(measure: str | None, agg: str) -> str:

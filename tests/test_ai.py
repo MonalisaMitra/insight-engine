@@ -60,7 +60,7 @@ def fake_claude(monkeypatch):
             assert kw.get("tool_choice") == {"type": "tool", "name": "submit_insight"}
             return _msg(uses=[("submit_insight", {
                 "headline": "Revenue is **up**. Focus on the West.",
-                "insights": [{"type": "driver", "title": "West leads", "detail": "West has 33% share.", "value": "33%", "sentiment": "good"},
+                "insights": [{"type": "driver", "title": "West leads", "detail": "West has the largest share.", "sentiment": "good"},
                              {"type": "risk", "title": "South lags", "detail": "South is lowest.", "sentiment": "bad"}],
                 "actions": ["Grow the West."], "watch": ["West concentration."], "next_questions": ["revenue by product in West"]})],
                 model=model)

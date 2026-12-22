@@ -628,14 +628,8 @@ function interpFooter(it, question) {
 }
 
 function speak(res, btn) {
-  if (!("speechSynthesis" in window)) { toast("Read-aloud isn't supported in this browser."); return; }
-  if (speechSynthesis.speaking) { speechSynthesis.cancel(); btn.classList.remove("on"); return; }
-  const parts = [plain(res.ai_answer || res.headline), plain(res.ai_summary || ""), ...((res.pulse && res.pulse.summary) || []).map(plain), ...(res.insights || []).slice(0, 3).map(plain)];
-  const u = new SpeechSynthesisUtterance(parts.join(". ").replace(/\s+/g, " "));
-  u.rate = 1.02;
-  u.onend = () => btn.classList.remove("on");
-  btn.classList.add("on");
-  speechSynthesis.speak(u);
+  const parts = [res.ai_answer || res.headline, res.ai_summary || "", ...((res.pulse && res.pulse.summary) || []), ...(res.insights || []).slice(0, 3)];
+  speakInsight(parts, shownLang(btn), btn);                                   // in the language the card is shown in
 }
 
 async function download(kind, res, card, title) {
@@ -723,6 +717,7 @@ async function loadMetrics() {
       const tile = metricTile(m);
       tile.classList.add("bare");
       el.appendChild(tile);
+      if (m.story) el.insertAdjacentHTML("beforeend", `<p class="mstory">${md(m.story)}</p>`);
       if (m.top_insight) el.insertAdjacentHTML("beforeend", `<div class="minsight">${md(m.top_insight.title)}</div>`);
       el.onclick = () => openMetric(m.metric.id);
       grid.appendChild(el);
@@ -1267,3 +1262,14 @@ async function refreshModel() {
     if ((s && s.tables) || tries > 20) { clearInterval(poll); loadSources(); refreshWelcomeChips(); }
   }, 1500);
 })();
+
+/* Metrics and Predict: one language switch per page; anything the page loads later follows the chosen language */
+["metricsView", "predictView"].forEach((id) => {
+  const page = $(`#${id} .page`);
+  const controls = $(`#${id} .page-head .controls`);
+  if (!page || !controls) return;
+  attachTranslator(controls, page, { inline: true });
+  let t = null;
+  new MutationObserver(() => { clearTimeout(t); t = setTimeout(() => retranslate(page), 500); })
+    .observe(page, { childList: true, subtree: true });
+});

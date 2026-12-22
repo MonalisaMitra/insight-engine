@@ -23,7 +23,10 @@ function drawLineAnimation(n) {
 }
 
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-const md = (s) => esc(s).replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>").replace(/\*(.+?)\*/g, "<em>$1</em>");
+/* {{good:up 12%}} / {{bad:down 4%}}: a figure marked by the server (or Claude) as good or bad news -> bold green / bold red */
+const MARKS = /\{\{(good|bad):(.+?)\}\}/g;
+const md = (s) => esc(s).replace(MARKS, '<strong class="num-$1">$2</strong>')
+  .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>").replace(/\*(.+?)\*/g, "<em>$1</em>");
 /* small markdown for AI text: paragraphs, bullet/numbered lists, bold/italic */
 function mdBlock(text) {
   const out = []; let list = null;
@@ -77,9 +80,11 @@ function setAiSummary(card, text, model, extra = null, streaming = false) {
         <div class="pa-tag">${esc(INSIGHT_TYPE[p.type] || "Insight")}</div>
         <div class="pa-title">${md(p.title)}</div>${p.value ? `<div class="pa-value">${esc(p.value)}</div>` : ""}
         <div class="pa-detail">${md(p.detail || "")}</div></div>`).join("")}</div>` : ""}
+    ${!streaming && x.checked && x.checked.removed ? `<p class="pa-checked">Checked against your data: ${x.checked.removed} statement${x.checked.removed > 1 ? "s" : ""} with figures that didn't match were left out.</p>` : ""}
     ${list("Recommended actions", x.recommendations, "pa-do") || list("Risks to watch", x.risks, "watch") ? `<div class="pa-foot">${list("Recommended actions", x.recommendations, "pa-do")}${list("Risks to watch", x.risks, "watch")}</div>` : ""}
     ${(x.next_questions || []).length ? `<div class="pa-next"><span class="pa-sub">Ask next</span>${x.next_questions.map((q) => `<button type="button" class="chip sm" data-q="${esc(q)}">${esc(q)}</button>`).join("")}</div>` : ""}`;
   $$("[data-q]", box).forEach((b) => (b.onclick = () => { if (typeof ask === "function") { if (typeof switchView === "function") switchView("ask"); ask(b.dataset.q); } }));
+  if (!streaming) retranslate(card);              // the finished AI insight follows the card's language
 }
 function setAiError(card, message) {
   let box = $(".ai-summary", card);
@@ -88,7 +93,7 @@ function setAiError(card, message) {
   box.innerHTML = `${aiBadge()}<span class="muted">AI insight unavailable: ${esc(message)}</span>`;
 }
 
-const plain = (s) => String(s ?? "").replace(/\*\*/g, "").replace(/[▲▼■]/g, "");
+const plain = (s) => String(s ?? "").replace(MARKS, "$2").replace(/\*\*/g, "").replace(/[▲▼■]/g, "");
 
 function compact(v, pct) {
   if (v === null || v === undefined || isNaN(v)) return "–";
@@ -156,6 +161,7 @@ function renderAnswerCard(res, question, opts = {}) {
   const fu = $(".followups", card);
   if (opts.chip) (res.suggestions || []).slice(0, 5).forEach((s) => fu.appendChild(opts.chip(s)));
   if (!fu.children.length) { $(".followups-label", card).remove(); fu.remove(); }
+  attachTranslator(card);
   return card;
 }
 
@@ -241,7 +247,7 @@ function sparkline(canvas, spark, sentiment) {
 function chartCard(spec, big = false) {
   const card = document.createElement("div");
   card.className = "chart-card" + (big ? " big" : "");
-  card.innerHTML = `<h4>${esc(spec.title || "")}</h4><div class="chart-box"><canvas></canvas></div>`;
+  card.innerHTML = `<h4>${esc(spec.title || "")}</h4>${spec.caption ? `<p class="chart-caption">${md(spec.caption)}</p>` : ""}<div class="chart-box"><canvas></canvas></div>`;
   const n = (spec.labels || []).length;
   if (spec.type === "hbar") $(".chart-box", card).style.height = Math.max(200, Math.min(640, 26 * n + 50)) + "px";
   requestAnimationFrame(() => drawChart($("canvas", card), spec));
@@ -388,6 +394,7 @@ function renderBrief(b, opts = {}) {
   }
   const nq = $(".nq", el);
   if (nq) (b.next_questions || []).forEach((q) => nq.appendChild(opts.chip ? opts.chip(q) : Object.assign(document.createElement("span"), { className: "chip", textContent: q })));
+  attachTranslator(el);
   return el;
 }
 
@@ -420,7 +427,7 @@ function paintNumbers(el) {
   const nodes = [];
   while (walker.nextNode()) if (SIGNED.test(walker.currentNode.nodeValue)) nodes.push(walker.currentNode);
   nodes.forEach((n) => {
-    if (n.parentElement && n.parentElement.closest(".num-pos, .num-neg, .delta-chip, select, option")) return;
+    if (n.parentElement && n.parentElement.closest(".num-pos, .num-neg, .num-good, .num-bad, .delta-chip, select, option")) return;
     const frag = document.createDocumentFragment();
     let last = 0;
     const v = n.nodeValue;
@@ -445,10 +452,12 @@ function paintTones(root) {
   pick(TONE_SEL).forEach((el) => {
     if (el.dataset.toned) return;
     el.dataset.toned = "1";
-    const { tone, level } = toneOf(el.textContent);
+    const mark = el.querySelector(".num-good, .num-bad");   // the server already said whether this is good news
+    const { tone, level } = mark ? { tone: mark.classList.contains("num-good") ? "good" : "bad", level: 2 } : toneOf(el.textContent);
     el.classList.add("tone", "tone-" + tone, "lv" + level);
   });
-  pick(PAINT_SEL).forEach((el) => { if (!el.dataset.painted) { el.dataset.painted = "1"; paintNumbers(el); } });
+  // older saved results have no marks: fall back to colouring signed numbers (+ green, − red)
+  pick(PAINT_SEL).forEach((el) => { if (!el.dataset.painted) { el.dataset.painted = "1"; if (!el.querySelector(".num-good, .num-bad")) paintNumbers(el); } });
 }
 
 /* "Needs your attention": the biggest movers across all metrics, coloured by whether the change is good or bad */
@@ -467,4 +476,165 @@ function renderAttention(box, metrics) {
   $$(".att", box).forEach((b) => (b.onclick = () => {
     if (typeof switchView === "function") { switchView("metrics"); setTimeout(() => window.openMetric && openMetric(b.dataset.id), 300); }
   }));
+}
+
+/* ------------------------------------------------------------------ translator: English · বাংলা · हिन्दी
+   One switch per insight (answer, brief, metric) or per page. The server's built-in translator does the work with no AI;
+   Claude only helps with free-written text, when it is set up. Every figure and good/bad colour must survive unchanged,
+   or that sentence stays in English. */
+const TR_LANGS = [["en", "EN", "English"], ["bn", "বাংলা", "Bengali"], ["hi", "हिन्दी", "Hindi"]];
+const TR_SEL = [".headline", ".notes > div", ".kpi .label", ".kpi .sub", ".chart-card h4", ".chart-caption", ".summary-title", ".summary-box p",
+  ".icard .tag", ".icard .ititle", ".icard .itext", ".insights li", ".details > summary", ".pa-headline", ".pa-tag", ".pa-title", ".pa-detail",
+  ".pa-sub", ".pa-list li", ".pa-checked", ".ai-answer > p", ".ai-answer li", ".brief-headline", ".brief-summary", ".finding b", ".finding p",
+  ".finding small", ".decision b", ".decision p", ".brief ul.plain li", ".brief h3", ".mname", ".mperiod", ".vs", ".mstory", ".minsight",
+  ".pred-text", ".sec-head h2", ".fc-card .muted", ".att-head b", ".att-head span", ".followups-label", ".tsum"].join(", ");
+const TR_ORIG = new WeakMap();
+
+/* the element's text with its formatting as marks, so the translation can be drawn the same way */
+function toMarked(node) {
+  let out = "";
+  node.childNodes.forEach((n) => {
+    if (n.nodeType === 3) { out += n.nodeValue; return; }
+    if (n.nodeType !== 1) return;
+    const inner = toMarked(n);
+    if (n.matches("strong.num-good, .num-pos")) out += `{{good:${inner}}}`;
+    else if (n.matches("strong.num-bad, .num-neg")) out += `{{bad:${inner}}}`;
+    else if (n.matches("strong, b")) out += `**${inner}**`;
+    else if (n.matches("em, i")) out += `*${inner}*`;
+    else if (n.matches("br")) out += " ";
+    else out += inner;
+  });
+  return out.replace(/\s+/g, " ").trim();
+}
+function trTargets(root) {
+  const all = [...root.querySelectorAll(TR_SEL)].filter((el) => !el.closest(".tr-bar") && el.textContent.trim()
+    && !el.querySelector("canvas, button, input, select, textarea, details") && !/^[\d\s.,%KMB+\-−–:/()]*$/.test(el.textContent.trim()));
+  return all.filter((el) => !all.some((o) => o !== el && o.contains(el)));       // outermost only
+}
+function trRestore(root) {
+  trTargets(root).forEach((el) => { const o = TR_ORIG.get(el); if (o && el.lang) { el.innerHTML = o.html; el.removeAttribute("lang"); } });
+}
+function trSetBar(bar, lang) {
+  $$("button[data-lang]", bar).forEach((b) => { b.classList.toggle("on", b.dataset.lang === lang); b.setAttribute("aria-pressed", b.dataset.lang === lang); });
+}
+async function translateIn(root, lang) {
+  const bar = root._trBar;
+  root._trLang = lang;
+  if (bar) trSetBar(bar, lang);
+  if (lang === "en") { trRestore(root); return; }
+  const els = trTargets(root).filter((el) => el.lang !== lang);
+  els.forEach((el) => { if (!el.lang) TR_ORIG.set(el, { html: el.innerHTML, src: toMarked(el) }); });
+  if (!els.length) return;
+  if (bar) bar.classList.add("busy");
+  try {
+    const r = await post("/api/translate", { lang, texts: els.map((el) => TR_ORIG.get(el).src) });
+    if (root._trLang !== lang) return;                                        // switched again meanwhile
+    els.forEach((el, i) => { el.innerHTML = md(r.texts[i]); el.lang = lang; });
+    if (r.kept_english) toast(`${r.kept_english} sentence${r.kept_english > 1 ? "s stay" : " stays"} in English: no exact translation is available for ${r.kept_english > 1 ? "them" : "it"} yet.`, 3600);
+  } catch (e) {
+    toast(e.message || "Translation failed.", 4200);
+    root._trLang = "en";
+    if (bar) trSetBar(bar, "en");
+    trRestore(root);
+  } finally { if (bar) bar.classList.toggle("busy", false); }
+}
+/* a switch at the top of `host` that translates everything inside `root` */
+function attachTranslator(host, root = host, opts = {}) {
+  if (!host || location.pathname.startsWith("/s/") || typeof post !== "function" || root._trBar) return;
+  const bar = document.createElement("div");
+  bar.className = "tr-bar" + (opts.inline ? " inline" : "");
+  bar.setAttribute("role", "group");
+  bar.setAttribute("aria-label", "Read this insight in");
+  bar.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.6 3.8 5.6 3.8 9s-1.3 6.4-3.8 9c-2.5-2.6-3.8-5.6-3.8-9S9.5 5.6 12 3z"/></svg>`
+    + TR_LANGS.map(([k, label, name]) => `<button type="button" data-lang="${k}" lang="${k}" title="${name}" aria-pressed="false">${label}</button>`).join("");
+  root._trBar = bar;
+  if (opts.inline) host.appendChild(bar); else host.prepend(bar);
+  $$("button[data-lang]", bar).forEach((b) => (b.onclick = (e) => {
+    e.stopPropagation();
+    stopSpeaking();                                                           // the voice follows the language: start again in the new one
+    translateIn(root, b.dataset.lang);
+  }));
+  trSetBar(bar, "en");                                                        // always opens in English; a choice applies to this area only
+  root._trLang = "en";
+}
+try { localStorage.removeItem("ie.lang"); } catch {}                          // forget a language remembered by earlier versions
+/* new content arrived inside an already-translated area (AI insight finished, page reloaded): translate it too */
+function retranslate(root) {
+  if (root && root._trLang && root._trLang !== "en") translateIn(root, root._trLang);
+}
+
+/* ------------------------------------------------------------------ read aloud, in the language the insight is shown in
+   The text is translated the same way as on screen, then read with a voice for that language. A sentence that stays in
+   English is read with an English voice. If the device has no Bengali or Hindi voice, the English is read instead. */
+const VOICE_LANG = { en: "en", bn: "bn", hi: "hi" };
+const SAY_UNITS = {
+  en: { K: " thousand", M: " million", B: " billion" },
+  bn: { K: " হাজার", M: " মিলিয়ন", B: " বিলিয়ন" },
+  hi: { K: " हज़ार", M: " मिलियन", B: " बिलियन" },
+};
+/* the language an element is shown in: that of the nearest area with a translator switch */
+function shownLang(el) {
+  for (let n = el; n; n = n.parentElement) if (n._trLang) return n._trLang;
+  return "en";
+}
+function voicesReady() {
+  const v = speechSynthesis.getVoices();
+  if (v.length) return Promise.resolve(v);
+  return new Promise((done) => {                                              // some browsers load the voice list late
+    const t = setTimeout(() => done(speechSynthesis.getVoices()), 1200);
+    speechSynthesis.addEventListener("voiceschanged", () => { clearTimeout(t); done(speechSynthesis.getVoices()); }, { once: true });
+  });
+}
+function voiceFor(voices, lang) {
+  const code = VOICE_LANG[lang] || "en";
+  const ok = voices.filter((v) => (v.lang || "").toLowerCase().replace("_", "-").split("-")[0] === code);
+  const region = lang === "en" ? null : "-in";
+  return ok.find((v) => v.localService && region && v.lang.toLowerCase().replace("_", "-").endsWith(region))
+    || ok.find((v) => v.default) || ok.find((v) => v.localService) || ok[0] || null;
+}
+/* plain words a voice reads well: no marks, 4.2K as "4.2 thousand" */
+function sayable(text, lang) {
+  const u = SAY_UNITS[lang] || SAY_UNITS.en;
+  return plain(text).replace(/(\d)\s?([KMB])\b/g, (_, d, k) => d + u[k]).replace(/\bpts\b/g, lang === "en" ? "percentage points" : "pts")
+    .replace(/\s+/g, " ").trim();
+}
+let SPEAK_BTN = null;
+function stopSpeaking() {
+  if (!("speechSynthesis" in window)) return;
+  speechSynthesis.cancel();
+  if (SPEAK_BTN) SPEAK_BTN.classList.remove("on");
+  SPEAK_BTN = null;
+}
+/* read `parts` (English insight text, marks allowed) aloud in `lang`; the button shows it is speaking and stops it */
+async function speakInsight(parts, lang, btn) {
+  if (!("speechSynthesis" in window)) { toast("Read-aloud isn't supported in this browser."); return; }
+  if (SPEAK_BTN === btn || speechSynthesis.speaking) { stopSpeaking(); return; }
+  parts = parts.map((t) => String(t || "").trim()).filter(Boolean);
+  if (!parts.length) return;
+  SPEAK_BTN = btn;
+  btn.classList.add("on");
+  const voices = await voicesReady();
+  let said = parts.map((t) => ({ text: t, lang: "en" }));
+  if (lang && lang !== "en") {
+    const name = (TR_LANGS.find((l) => l[0] === lang) || [])[2] || lang;
+    if (!voiceFor(voices, lang)) {
+      toast(`This device has no ${name} voice, so it reads in English. You can add one in your system's speech or accessibility settings.`, 5200);
+    } else {
+      try {
+        const r = await post("/api/translate", { lang, texts: parts });
+        said = parts.map((t, i) => ({ text: r.texts[i], lang: r.texts[i] !== t ? lang : "en" }));
+      } catch (e) { toast(`Couldn't translate for reading aloud, so it reads in English. ${e.message || ""}`, 4200); }
+    }
+  }
+  if (SPEAK_BTN !== btn) return;                                              // stopped while getting ready
+  const en = voiceFor(voices, "en");
+  said.forEach((p, i) => {
+    const u = new SpeechSynthesisUtterance(sayable(p.text, p.lang));
+    const v = voiceFor(voices, p.lang) || en;
+    if (v) u.voice = v;
+    u.lang = v ? v.lang : (p.lang === "en" ? "en-US" : p.lang + "-IN");
+    u.rate = p.lang === "en" ? 1.02 : 0.95;
+    if (i === said.length - 1) u.onend = u.onerror = () => { if (SPEAK_BTN === btn) stopSpeaking(); };
+    speechSynthesis.speak(u);                                                 // one utterance a part: long ones get cut off in some browsers
+  });
 }

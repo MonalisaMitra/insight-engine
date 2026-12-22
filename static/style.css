@@ -635,8 +635,11 @@ td.num, th.num { text-align: right; }
 
 /* ---------------- navigation: main features first, the rest aside */
 .rail-nav { flex: 1; }
-.rail-nav button.secondary { margin-top: auto; opacity: .75; }
-.rail-nav button.secondary::before { content: ""; position: absolute; top: -10px; left: 18px; right: 18px; height: 1px; background: var(--ink-2); }
+/* Admin and Schedules: one group pinned to the bottom of the rail, under a single divider */
+.rail-bottom { margin-top: auto; display: flex; flex-direction: column; gap: 4px; padding-top: 12px; position: static; }
+.rail-bottom::before { content: ""; height: 1px; margin: 0 8px 6px; background: var(--ink-2); }
+.rail-nav button.secondary { opacity: .75; }
+.rail-nav button.secondary.active, .rail-nav button.secondary:hover { opacity: 1; }
 .data-btn { display: inline-flex; align-items: center; gap: 7px; border: 1px solid var(--border); background: var(--surface); color: var(--text-2); border-radius: 999px; padding: 6px 13px 6px 10px; font-size: 13px; font-weight: 500; transition: border-color .15s, color .15s, background .15s; }
 .data-btn svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 .data-btn:hover, .data-btn.active { border-color: var(--accent-line); background: var(--hover-bg); }
@@ -752,8 +755,28 @@ td.num, th.num { text-align: right; }
 .data-btn { display: none; }
 
 /* ---------------- colour coding: green = good for the business, red = bad, stronger = bigger change */
-.num-pos { color: var(--good); font-weight: 600; }
-.num-neg { color: var(--bad); font-weight: 600; }
+.num-pos, .num-good { color: var(--good); font-weight: 750; }
+.num-neg, .num-bad { color: var(--bad); font-weight: 750; }
+.kpi .delta.good { color: var(--good); font-weight: 700; } .kpi .delta.bad { color: var(--bad); font-weight: 700; }
+.chart-caption { margin: 2px 0 10px; font-size: 13.5px; line-height: 1.5; color: var(--text-2); max-width: 75ch; }
+.chart-caption strong { color: var(--text); }
+.chart-caption .num-good { color: var(--good); } .chart-caption .num-bad { color: var(--bad); }
+.mstory { margin: 8px 0 0; font-size: 13px; line-height: 1.45; color: var(--text-2); }
+.pa-checked { margin: 10px 0 0; font-size: 12px; color: var(--text-3, var(--text-2)); }
+
+/* language switch on every insight: EN · বাংলা · हिन्दी */
+.tr-bar { display: flex; align-items: center; justify-content: flex-end; gap: 2px; margin: -2px 0 8px auto; width: fit-content;
+  padding: 2px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface); }
+.tr-bar.inline { margin: 0; align-self: flex-end; }
+.tr-bar svg { width: 15px; height: 15px; margin: 0 4px 0 6px; fill: none; stroke: var(--text-2); stroke-width: 1.6; }
+.tr-bar button { border: none; background: none; color: var(--text-2); font: inherit; font-size: 12.5px; font-weight: 600; padding: 3px 10px; border-radius: 999px; cursor: pointer; }
+.tr-bar button:hover { color: var(--text); background: var(--surface-2); }
+.tr-bar button.on { background: var(--good-bg); color: var(--good); }
+.tr-bar.busy button.on { animation: tr-pulse 1s ease-in-out infinite; }
+@keyframes tr-pulse { 50% { opacity: .45; } }
+[lang=bn] { font-family: "Noto Sans Bengali", "Hind Siliguri", "Kohinoor Bangla", "Bangla Sangam MN", "Nirmala UI", var(--f-ui), sans-serif; }
+[lang=hi] { font-family: "Noto Sans Devanagari", "Hind", "Kohinoor Devanagari", "Devanagari Sangam MN", "Nirmala UI", var(--f-ui), sans-serif; }
+[lang=bn], [lang=hi] { line-height: 1.6; }
 .tone { position: relative; border-radius: 8px; }
 li.tone { list-style: none; margin-left: -20px; padding: 6px 10px 6px 14px; margin-bottom: 4px; }
 li.tone::before, p.tone::before, .finding.tone::before, .trail .tsum.tone::before, .minsight.tone::before { content: ""; position: absolute; left: 0; top: 6px; bottom: 6px; width: 3px; border-radius: 3px; background: var(--border-strong); }
@@ -841,7 +864,7 @@ p.tone { padding: 6px 10px 6px 14px; margin: 0 0 6px; }
 
 /* ---------------- accounts, admin panel, sharing */
 body:not(.is-admin) .admin-only { display: none !important; }
-body:not(.can-edit) .dock, body:not(.can-edit) #dataBtn, body:not(.can-edit) #connActions,
+body:not(.can-edit) .edit-only, body:not(.can-edit) .dock, body:not(.can-edit) #dataBtn, body:not(.can-edit) #connActions,
 body:not(.can-edit) [data-act=schedule], body:not(.can-edit) .conn-table .manage { display: none !important; }
 body:not(.can-edit) .app { grid-template-columns: var(--rail) minmax(0, 1fr); }
 .inbox-btn { position: relative; display: grid; place-items: center; }
@@ -895,6 +918,15 @@ body:not(.can-edit) .app { grid-template-columns: var(--rail) minmax(0, 1fr); }
 .setup-list li { background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-m); padding: 12px 14px; font-size: 14px; line-height: 1.5; color: var(--text-2); }
 .setup-list b { color: var(--text); margin-right: 6px; }
 .setup-card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-l); padding: 22px 24px; box-shadow: var(--shadow); margin-top: 0; }
+.setup-card h2 { margin: 0 0 6px; font-size: 18px; }
+.setup-card > .row { display: flex; gap: 8px; margin: 14px 0; }
+.setup-card > .row input { flex: 1; min-width: 0; }
+.setup-wait { background: var(--surface-2, rgba(19,117,110,.08)); border: 1px solid var(--border); border-radius: var(--r-s); padding: 10px 12px; font-size: 13.5px; margin-bottom: 14px; }
+.setup-steps { display: flex; gap: 8px; margin-bottom: 14px; font-size: 12.5px; font-weight: 600; }
+.setup-steps span { padding: 4px 10px; border-radius: 999px; background: var(--surface-2); color: var(--text-2); }
+.setup-steps span.on { background: var(--good-bg); color: var(--good); }
+.setup-sent { margin: 0 0 12px; font-size: 13.5px; line-height: 1.5; }
+.setup-links { display: flex; justify-content: space-between; margin-top: 10px; }
 
 .settings-list { display: flex; flex-direction: column; gap: 12px; max-width: 880px; }
 .setting { display: flex; justify-content: space-between; align-items: center; gap: 20px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-m); padding: 16px 18px; }
@@ -970,8 +1002,7 @@ body:not(.can-edit) .app { grid-template-columns: var(--rail) minmax(0, 1fr); }
   .dock-tip { display: none; }
   .data-btn span { display: none; }
   .data-btn { padding: 8px; }
-  .rail-nav button.secondary { margin-top: 0; }
-  .rail-nav button.secondary::before { display: none; }
+  .rail-bottom { display: contents; }
   .features { grid-template-columns: 1fr; }
   .app { grid-template-columns: 1fr; grid-template-rows: 1fr auto; }
   .att-row { grid-template-columns: 1fr 1fr; }

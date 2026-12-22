@@ -16,10 +16,9 @@ import numpy as np
 import pandas as pd
 
 from . import forecasting as FC
-from .common import (GRAIN_NAME, fmt, is_pct_col, period_label, time_series, trim_partial_first)
+from .common import (GRAIN_NAME, LOWER_BETTER, change_words, fmt, in_every, is_pct_col, period_label, time_series, tone,
+                     trim_partial_first)
 
-LOWER_BETTER = re.compile(r"(cost|expense|discount|churn|return|refund|complaint|defect|delay|cancel|lead.?time|"
-                          r"days.?to|bounce|error|loss|debt|overdue|backlog|attrition)", re.I)
 PERIOD = {"D": "D", "W": "W", "M": "M", "Q": "Q", "Y": "Y"}
 INSIGHT_LABEL = {
     "pop": "Period over period change", "drivers": "Top drivers", "detractors": "Top detractors",
@@ -196,10 +195,17 @@ def analyze(df: pd.DataFrame, m: Metric, grain: str | None = None, compare: str 
     if delta is not None:
         word = "up" if delta > 0 else "down" if delta < 0 else "flat"
         mag = f"{abs(delta) * 100:.1f} pts" if pf else f"{abs(pct or 0):.1%}"
-        detail = f"from {F(prev)}" if pf else f"({'+' if delta >= 0 else ''}{F(delta)})"
+        if word == "flat":
+            text = f"{m.name} is **{F(cur)}** for {cur_label}, the same as the {prev_name}."
+        elif pf:
+            text = (f"{m.name} is **{F(cur)}** for {cur_label}, "
+                    f"{tone(f'{word} {abs(delta) * 100:.1f} percentage points', sentiment)} from {F(prev)} in the {prev_name}.")
+        else:
+            text = (f"{m.name} is **{F(cur)}** for {cur_label}, {tone(f'{word} {abs(pct or 0):.1%}', sentiment) if pct is not None else word} "
+                    f"({tone(_fmt_signed(delta, pf), sentiment)}) compared with the {prev_name}, which was {F(prev)}."
+                    + (f" {_plain_ratio(pct)}" if _plain_ratio(pct) else ""))
         cards.append(_card("pop", f"{m.name} is {word} {mag} vs {prev_name.split(' (')[0]}" if word != "flat" else f"{m.name} is flat vs {prev_name.split(' (')[0]}",
-                           f"{m.name} is **{F(cur)}** for {cur_label}, {word} **{mag}** {detail} compared with the {prev_name}"
-                           + ("." if pf else f", which was {F(prev)}."),
+                           text,
                            0.5 + min(abs(pct or 0), 1) * 0.4, sentiment=sentiment,
                            chart={"type": "bar", "title": "", "labels": [prev_name.split("(")[-1].rstrip(")"), cur_label.split(" to date")[0] + (" (to date)" if not full else "")],
                                   "series": [{"name": m.name, "data": [prev, cur]}], "format": "percent" if pf else "number"}))
@@ -219,7 +225,7 @@ def analyze(df: pd.DataFrame, m: Metric, grain: str | None = None, compare: str 
                 if pct is None or abs(adj - pct) >= 0.03:
                     o = (oc or op)[0]
                     cards[0]["text"] += (f" Excluding a one-off day on {o.date:%d %b %Y} ({'+' if o.excess >= 0 else ''}{F(o.excess)} vs a normal day)"
-                                         f" in the {'current' if oc else 'earlier'} period, the underlying change is **{_chg(adj)}**.")
+                                         f" in the {'current' if oc else 'earlier'} period, the underlying change is {change_words(adj, m.polarity)}.")
                     cards[0]["underlying_pct"] = adj
 
     # period in progress: project where it lands
@@ -233,7 +239,7 @@ def analyze(df: pd.DataFrame, m: Metric, grain: str | None = None, compare: str 
             cards.append(_card("pace", f"{m.name} is on pace for {F(nc.projected)} this {gname}",
                                f"With **{F(nc.booked)}** booked in the first {nc.days_done} of {nc.days_total} days and a typical day for each "
                                f"remaining weekday, {period_label(p_start, grain)} should land around **{F(nc.projected)}** "
-                               f"(likely {F(nc.low)} – {F(nc.high)})" + (f", {_chg(vs)} vs the full previous {gname}." if vs is not None else "."),
+                               f"(likely {F(nc.low)} – {F(nc.high)})" + (f", {change_words(vs, m.polarity)} on the full previous {gname}." if vs is not None else "."),
                                0.7, None, _sent(vs, m.polarity) if vs is not None else "neutral"))
 
     comp = _complete(s, full).dropna()
@@ -256,8 +262,9 @@ def analyze(df: pd.DataFrame, m: Metric, grain: str | None = None, compare: str 
             xs = np.arange(len(comp) - len(win), len(comp)) - (len(comp) - 1 - len(hist))
             expected_line = np.polyval(coef, xs)
             cards.append(_card("unusual", f"{period_label(comp.index[-1], grain)} was unusually {hl}",
-                               f"{m.name} reached **{F(v)}** in {period_label(comp.index[-1], grain)}, well {'above' if z > 0 else 'below'} "
-                               f"the expected range of {F(exp - 2 * sd)} – {F(exp + 2 * sd)} based on the recent trend.",
+                               f"{m.name} reached {tone(F(v), _sent(z, m.polarity))} in {period_label(comp.index[-1], grain)}, well {'above' if z > 0 else 'below'} "
+                               f"the expected range of {F(exp - 2 * sd)} – {F(exp + 2 * sd)} based on the recent trend"
+                               + (f" ({change_words((v - exp) / abs(exp), m.polarity)} on the expected {F(exp)})." if exp and not pf else "."),
                                0.78 + min(abs(z) / 20, 0.15), sentiment=_sent(z, m.polarity),
                                chart={"type": "line", "title": "", "labels": [period_label(i, grain) for i in win.index],
                                       "format": "percent" if pf else "number",
@@ -277,12 +284,12 @@ def analyze(df: pd.DataFrame, m: Metric, grain: str | None = None, compare: str 
         if last_v > comp.iloc[:-1].max():
             prior = comp.iloc[:-1]
             cards.append(_card("record_high", f"Record high in {lab}",
-                               f"{lab} was the highest {gname} on record for {m.name} at **{F(last_v)}**, beating "
+                               f"{lab} was the highest {gname} on record for {m.name} at {tone(F(last_v), _sent(1, m.polarity))}, beating "
                                f"{period_label(prior.idxmax(), grain)} ({F(prior.max())}).", 0.8, ch, _sent(1, m.polarity)))
         elif last_v < comp.iloc[:-1].min():
             prior = comp.iloc[:-1]
             cards.append(_card("record_low", f"Record low in {lab}",
-                               f"{lab} was the lowest {gname} on record for {m.name} at **{F(last_v)}**, below "
+                               f"{lab} was the lowest {gname} on record for {m.name} at {tone(F(last_v), _sent(-1, m.polarity))}, below "
                                f"{period_label(prior.idxmin(), grain)} ({F(prior.min())}).", 0.8, ch, _sent(-1, m.polarity)))
 
     # 4. trend change / current trend
@@ -299,15 +306,20 @@ def analyze(df: pd.DataFrame, m: Metric, grain: str | None = None, compare: str 
               "series": [{"name": m.name, "data": [float(a) for a in win.values]},
                          {"name": f"Last {k} {gname}s trend", "data": [None] * (len(win) - k) + [float(a) for a in fit_rec], "style": "dashed"}]}
         direction = "rising" if s_rec > 0.005 else "falling" if s_rec < -0.005 else "flat"
+        # a rate moves in percentage points a period; an amount in % a period
+        _rate = (lambda sl: f"{_dir(sl)} about {abs(sl * mean_) * 100:.2f} percentage points a {gname}") if pf else \
+            (lambda sl: f"{_dir(sl)} about {abs(sl):.1%} a {gname}")
         if s_bef is not None and np.sign(s_rec) != np.sign(s_bef) and abs(s_rec) > 0.01 and abs(s_bef) > 0.01:
             cards.append(_card("trend_change", f"{m.name} has turned {'upward' if s_rec > 0 else 'downward'}",
-                               f"Over the last {k} {gname}s {m.name} has been {direction} (about **{s_rec:+.1%} per {gname}**), "
-                               f"after {'rising' if s_bef > 0 else 'falling'} {abs(s_bef):.1%} per {gname} in the {k} {gname}s before.",
+                               f"Over the last {k} {gname}s {m.name} has been "
+                               f"{tone(_rate(s_rec), _sent(s_rec, m.polarity))}, "
+                               f"after {tone(_rate(s_bef), _sent(s_bef, m.polarity))} in the {k} {gname}s before.",
                                0.72, ch, _sent(s_rec, m.polarity)))
         else:
             cards.append(_card("trend", f"{m.name} is {direction} over the last {k} {gname}s",
-                               f"Over the last {k} comp_tlete {gname}s, {m.name} has been {direction}"
-                               + (f", changing about **{s_rec:+.1%} per {gname}**." if direction != "flat" else " with no clear direction."),
+                               f"Over the last {k} complete {gname}s, {m.name} has been "
+                               + (f"{tone(_rate(s_rec), _sent(s_rec, m.polarity))} on average."
+                                  if direction != "flat" else "flat, with no clear direction."),
                                0.42 + min(abs(s_rec) * 3, 0.2), ch, _sent(s_rec, m.polarity) if direction != "flat" else "neutral"))
 
     # 5. drivers / detractors and 6. contributors / concentration (per dimension)
@@ -344,28 +356,30 @@ def analyze(df: pd.DataFrame, m: Metric, grain: str | None = None, compare: str 
             dn = dd[dd < 0].sort_values()
             lead = up if delta > 0 else dn
             kind = "drivers" if delta > 0 else "detractors"
-            names = ", ".join(f"**{i}** ({'+' if v > 0 else ''}{F(v)})" for i, v in lead.head(3).items())
+            T = lambda v: tone(_fmt_signed(v, pf), _sent(v, m.polarity))  # noqa: E731
+            names = ", ".join(f"**{i}** ({T(v)})" for i, v in lead.head(3).items())
             other = dn if delta > 0 else up
-            tail = f" Partly offset by {', '.join(f'{i} ({F(v)})' for i, v in other.head(2).items())}." if len(other) else ""
+            tail = f" Partly offset by {', '.join(f'{i} ({T(v)})' for i, v in other.head(2).items())}." if len(other) else ""
             share = float(lead.iloc[0] / delta) if len(lead) and delta else 0
             if share > 1.2 and len(other):
                 # small net change hiding large offsetting moves
                 cards.append(_card(kind, f"Big offsetting moves by {dim}",
-                                   f"The net change of {'+' if delta > 0 else ''}{F(delta)} hides larger shifts by {dim}: "
-                                   f"{', '.join(f'**{i}** ({_fmt_signed(v, pf)})' for i, v in up.head(2).items())} went up while "
-                                   f"{', '.join(f'**{i}** ({_fmt_signed(v, pf)})' for i, v in dn.head(2).items())} went down.",
+                                   f"The net change of {T(delta)} hides larger shifts by {dim}: "
+                                   f"{', '.join(f'**{i}** ({T(v)})' for i, v in up.head(2).items())} went up while "
+                                   f"{', '.join(f'**{i}** ({T(v)})' for i, v in dn.head(2).items())} went down.",
                                    0.6, chart, "neutral"))
             else:
                 cards.append(_card(kind, f"{lead.index[0]} {'drove' if delta > 0 else 'drove the drop in'} {m.name}" if len(lead) else f"Change by {dim}",
-                                   f"By {dim}, the {'increase' if delta > 0 else 'decrease'} of {'+' if delta > 0 else ''}{F(delta)} came mostly from {names}"
-                                   f"{f' — {lead.index[0]} alone explains {share:.0%}' if len(lead) and 0 < share else ''}.{tail}",
+                                   f"By {dim}, the {'increase' if delta > 0 else 'decrease'} of {T(delta)} came mostly from {names}"
+                                   f"{f' — {lead.index[0]} alone accounts for **{min(share, 1):.0%}** of it' if len(lead) and 0 < share <= 1 else ''}.{tail}",
                                    0.66 + min(share, 1) * 0.12, chart, _sent(delta, m.polarity)))
         else:
             hi, lo = dd.index[-1], dd.index[0]
-            lo_txt = (f"**{lo}** fell the most ({_fmt_signed(dd.iloc[0], pf)})" if dd.iloc[0] < 0
-                      else f"**{lo}** changed the least ({_fmt_signed(dd.iloc[0], pf)})")
-            hi_txt = (f"**{hi}** rose the most ({_fmt_signed(dd.iloc[-1], pf)})" if dd.iloc[-1] > 0
-                      else f"**{hi}** fell the least ({_fmt_signed(dd.iloc[-1], pf)})")
+            T = lambda v: tone(_fmt_signed(v, pf), _sent(v, m.polarity))  # noqa: E731
+            lo_txt = (f"**{lo}** fell the most ({T(dd.iloc[0])})" if dd.iloc[0] < 0
+                      else f"**{lo}** changed the least ({T(dd.iloc[0])})")
+            hi_txt = (f"**{hi}** rose the most ({T(dd.iloc[-1])})" if dd.iloc[-1] > 0
+                      else f"**{hi}** fell the least ({T(dd.iloc[-1])})")
             cards.append(_card("movers", f"{hi} moved the most" if dd.iloc[-1] > 0 else f"{lo} moved the most",
                                f"By {dim}, {hi_txt} and {lo_txt} compared with the {prev_name}.", 0.55, chart, "neutral"))
 
@@ -380,11 +394,11 @@ def analyze(df: pd.DataFrame, m: Metric, grain: str | None = None, compare: str 
                      "series": [{"name": m.name, "data": [float(v) for v in top.values]}], "format": "percent" if pf else "number"}
             rest = ", ".join(f"{i} ({sh[i]:.0%})" for i in cb.index[1:3])
             cards.append(_card("contributors", f"{cb.index[0]} is the top contributor",
-                               f"In {cur_label}, **{cb.index[0]}** contributes **{sh.iloc[0]:.0%}** of {m.name} by {dim}" +
+                               f"In {cur_label}, **{cb.index[0]}** contributes **{sh.iloc[0]:.0%}** of {m.name} by {dim} ({in_every(sh.iloc[0])})" +
                                (f", followed by {rest}." if rest else "."), 0.4, chart))
             if sh.iloc[0] >= 0.5 and len(cb) >= 3:
                 cards.append(_card("concentration", f"{m.name} depends heavily on {cb.index[0]}",
-                                   f"**{cb.index[0]}** accounts for **{sh.iloc[0]:.0%}** of {m.name} in {cur_label}. "
+                                   f"**{cb.index[0]}** accounts for {tone(f'{sh.iloc[0]:.0%}', 'bad')} of {m.name} in {cur_label} ({in_every(sh.iloc[0])}). "
                                    f"Any change there moves the whole metric — the other {len(cb) - 1} {dim} values share the rest.",
                                    0.62, None, "bad"))
 
@@ -403,6 +417,21 @@ def analyze(df: pd.DataFrame, m: Metric, grain: str | None = None, compare: str 
         "cards": cards, "summary": summary,
         "headline": next((c["text"] for c in cards if c["type"] not in ("pop",)), cards[0]["text"] if cards else ""),
     }
+
+
+def _dir(x) -> str:
+    return "rising" if x > 0 else "falling"
+
+
+def _plain_ratio(p) -> str:
+    """Big percentages in everyday words: +150% is 'about 2.5 times', -60% is 'less than half'."""
+    if p is None or not np.isfinite(p):
+        return ""
+    if p >= 0.9:
+        return f"That is about **{1 + p:.1f} times** the earlier level."
+    if p <= -0.5:
+        return f"That is {'less than half' if p < -0.5 else 'half'} the earlier level."
+    return ""
 
 
 def _fmt_signed(v, pf):

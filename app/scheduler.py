@@ -14,6 +14,7 @@ from email.mime.text import MIMEText
 from zoneinfo import ZoneInfo
 
 from . import store
+from .analytics.common import MARK, strip_marks
 
 log = logging.getLogger("insight-engine")
 
@@ -53,7 +54,8 @@ def smtp_configured() -> bool:
 def _email_html(s, res) -> str:
     def md(t):
         import re
-        return re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", html.escape(t or ""))
+        t = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", html.escape(t or ""))
+        return MARK.sub(lambda m: f"<b style='color:{'#23794A' if m.group(1) == 'good' else '#B9412B'}'>{m.group(2)}</b>", t)
     pulse = res.get("pulse") or {}
     kpis = "".join(f"<td style='padding:8px 14px;border:1px solid #e4e7ec;border-radius:8px'><div style='color:#5f6670;font-size:12px'>"
                    f"{html.escape(k['label'])}</div><div style='font-size:20px;font-weight:700'>{html.escape(str(k['value']))}</div></td>"
@@ -80,7 +82,7 @@ def send_email(s: dict, res: dict):
     msg["Subject"] = f"[Insight] {s['title']}"
     msg["From"] = os.environ.get("SMTP_FROM") or os.environ.get("SMTP_USER", "insights@localhost")
     msg["To"] = ", ".join(to)
-    msg.attach(MIMEText(res.get("headline", "").replace("**", ""), "plain"))
+    msg.attach(MIMEText(strip_marks(res.get("headline", "")), "plain"))
     msg.attach(MIMEText(_email_html(s, res), "html"))
     port = int(os.environ.get("SMTP_PORT", 587))
     with smtplib.SMTP(os.environ["SMTP_HOST"], port, timeout=30) as smtp:

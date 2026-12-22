@@ -59,7 +59,7 @@
         ${mode === "login" ? `<label>Work e-mail<input name="email" type="email" required autocomplete="username"></label>` : ""}
         ${mode === "invite" && invite.status === "invited" ? `<label>Your name<input name="name" value="${esc(invite.name)}" autocomplete="name"></label>` : ""}
         <label>Password<input name="password" type="password" required autocomplete="${mode === "login" ? "current-password" : "new-password"}"></label>
-        ${mode === "invite" ? `<p class="hint">At least 10 characters, with upper- and lower-case letters and a number.</p>` : ""}
+        ${mode === "invite" ? `<p class="hint">At least 12 characters, with upper- and lower-case letters and a number. Avoid common passwords.</p>` : ""}
         <div class="auth-err" id="authErr" role="alert"></div>
         <button class="btn primary full" type="submit">${mode === "login" ? "Sign in" : "Save password and continue"}</button>
       </form>
@@ -102,7 +102,7 @@
     openModal(`<h2>Change password</h2><form class="form" id="pwForm">
       <label>Current password<input name="current" type="password" required autocomplete="current-password"></label>
       <label>New password<input name="new" type="password" required autocomplete="new-password"></label>
-      <p class="hint">At least 10 characters, with upper- and lower-case letters and a number. You'll sign in again afterwards.</p>
+      <p class="hint">At least 12 characters, with upper- and lower-case letters and a number. Avoid common passwords. You'll sign in again afterwards.</p>
       <div class="auth-err" id="pwErr"></div>
       <div class="modal-actions"><button class="btn" type="button" data-close>Cancel</button><button class="btn primary">Change password</button></div></form>`, (box) => {
       $("#pwForm", box).onsubmit = async (e) => {
@@ -241,27 +241,83 @@
     ({ people: renderPeople, access: renderAccess, sharing: renderSharing, activity: renderActivity })[tab]($("#adminBody"), data);
   };
 
-  function renderSetup(page) {
+  async function renderSetup(page) {
+    const pend = SESSION.pending_admin;
+    let info = { email_codes: false, restricted: false };
+    try { info = await api("/api/auth/setup"); } catch { /* keep defaults */ }
+    const where = info.email_codes
+      ? "We'll e-mail it to the owner address set on the server."
+      : "It appears in the server log: Render → your service → <b>Logs</b>, search for “SETUP CODE”.";
     page.innerHTML = `<div class="setup">
       <div class="setup-intro"><h1>Secure this workspace</h1>
-        <p class="sub">Right now anyone with the link can use this app. Create the first admin account to turn on sign-in, roles,
-        per-person data access and sharing with people.</p>
+        <p class="sub">Right now anyone with the link can use this app. Name the first admin to turn on sign-in, roles,
+        per-person data access and sharing with people. They get a link to create their own password, and sign-in turns on
+        as soon as they do.</p>
         <ul class="setup-list"><li><b>Admin</b> ${ROLE_INFO.admin}</li><li><b>Editor</b> ${ROLE_INFO.editor}</li><li><b>Viewer</b> ${ROLE_INFO.viewer}</li></ul></div>
-      <form class="form setup-card" id="setupForm">
-        <label>Setup code<input name="code" required inputmode="numeric" autocomplete="one-time-code" placeholder="8 digits"></label>
-        <p class="hint">Proves you run this server. Find it in Render → your service → <b>Logs</b>: search for “setup code”.</p>
-        <label>Your name<input name="name" required autocomplete="name"></label>
-        <label>Work e-mail<input name="email" type="email" required autocomplete="username"></label>
-        <label>Password<input name="password" type="password" required autocomplete="new-password"></label>
-        <p class="hint">At least 10 characters, with upper- and lower-case letters and a number.</p>
+      <div class="setup-card" id="setupCard">
+      ${pend ? `<div class="setup-wait">Waiting for <b>${esc(pend.name)}</b> (${esc(pend.email)}) to open their link and create a password.
+        Lost the link? Generate a new code to get a new link, or to choose someone else.</div>` : ""}
+      <div class="setup-steps"><span class="on" id="st1">1 · Get a setup code</span><span id="st2">2 · Enter it</span></div>
+      <form class="form" id="setupForm">
+        <label>Admin's name<input name="name" required autocomplete="name" value="${esc(pend?.name || "")}"></label>
+        <label>Admin's work e-mail<input name="email" type="email" required autocomplete="email" value="${esc(pend?.email || "")}"></label>
+        <p class="hint">The app generates a one-time code that proves you run this server. ${where}
+          It works once and expires in 15 minutes.${info.restricted ? " Only the owner's e-mail can be used here." : ""}</p>
         <div class="auth-err" id="setupErr" role="alert"></div>
-        <button class="btn primary full" type="submit">Create admin and turn on sign-in</button>
-      </form></div>`;
-    $("#setupForm").onsubmit = async (e) => {
+        <button class="btn primary full" type="submit">Generate setup code</button>
+      </form></div></div>`;
+    const form = $("#setupForm");
+    const err = (m) => { $("#setupErr").textContent = m || ""; };
+    form.onsubmit = async (e) => {
       e.preventDefault();
-      try { await post("/api/auth/setup", Object.fromEntries(new FormData(e.target))); location.reload(); }
-      catch (err) { $("#setupErr").textContent = err.message; }
+      const fd = Object.fromEntries(new FormData(form));
+      const btn = $("button[type=submit]", form);
+      btn.disabled = true; err("");
+      try {
+        const r = await post("/api/auth/setup/code", { name: fd.name, email: fd.email });
+        codeStep(fd, r.sent_to);
+      } catch (x) { err(x.message); btn.disabled = false; }
     };
+
+    function codeStep(fd, sentTo) {
+      $("#st1").classList.remove("on"); $("#st2").classList.add("on");
+      form.innerHTML = `<p class="setup-sent">${sentTo === "email"
+          ? `We e-mailed a setup code to <b>${esc(fd.email)}</b>.`
+          : `Your setup code is in the server log: Render → your service → <b>Logs</b>, search for “SETUP CODE”.`}
+        It works once and expires in 15 minutes.</p>
+        <label>Setup code<input name="code" required inputmode="numeric" autocomplete="one-time-code" maxlength="9" placeholder="8 digits"></label>
+        <div class="auth-err" id="setupErr" role="alert"></div>
+        <button class="btn primary full" type="submit">Create admin and get sign-in link</button>
+        <div class="setup-links"><button class="linkbtn" type="button" id="setupResend">Send a new code</button>
+          <button class="linkbtn" type="button" id="setupBack">Change name or e-mail</button></div>`;
+      setTimeout(() => $("input[name=code]", form)?.focus(), 50);
+      $("#setupBack").onclick = () => renderSetup(page);
+      $("#setupResend").onclick = async () => {
+        try { const r = await post("/api/auth/setup/code", { name: fd.name, email: fd.email }); toast(r.sent_to === "email" ? "New code e-mailed." : "New code written to the server log."); }
+        catch (x) { err(x.message); }
+      };
+      form.onsubmit = async (e) => {
+        e.preventDefault();
+        const btn = $("button[type=submit]", form);
+        btn.disabled = true; err("");
+        try {
+          const r = await post("/api/auth/setup", { code: $("input[name=code]", form).value, email: fd.email, name: fd.name });
+          done(r);
+        } catch (x) { err(x.message); btn.disabled = false; }
+      };
+    }
+
+    function done(r) {
+      const u = r.user;
+      $("#setupCard").innerHTML = `<h2>Admin created: ${esc(u.name)}</h2>
+        <p class="muted">${r.emailed ? `We e-mailed a link to <b>${esc(u.email)}</b>. You can also send it yourself:`
+          : `Send this link to <b>${esc(u.email)}</b>, or open it now if that's you.`}
+        It works once and expires in 7 days. Sign-in turns on as soon as they create their password.</p>
+        <div class="row"><input readonly value="${esc(r.invite_url)}" id="setupUrl"><button class="btn" type="button" id="setupCopy">Copy</button></div>
+        <a class="btn primary full" href="${esc(r.invite_url)}">That's me: create my password</a>`;
+      $("#setupCopy").onclick = async () => { $("#setupUrl").select(); try { await navigator.clipboard.writeText(r.invite_url); } catch { document.execCommand("copy"); } toast("Link copied."); };
+      SESSION.pending_admin = { name: u.name, email: u.email };
+    }
   }
 
   function accessLabel(u, conns) {

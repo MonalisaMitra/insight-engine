@@ -10,8 +10,9 @@ from sklearn.ensemble import IsolationForest, RandomForestRegressor
 from sklearn.linear_model import Ridge
 
 from . import forecasting as FC
-from .common import (GRAIN_NAME, plural_unit, trim_partial_first, Result, aggregate, apply_filters, auto_grain, b, df_to_table, fmt, fmt_change,
-                     group_agg, is_pct_col, last_period_partial, measure_label, pct, period_label, time_series)
+from .common import (GRAIN_NAME, POLARITY, plural_unit, trim_partial_first, Result, aggregate, apply_filters, auto_grain, b, df_to_table, fmt,
+                     fmt_change, group_agg, is_pct_col, last_period_partial, measure_label, pct, period_label, polarity_of, pts_words, sentiment,
+                     strip_marks, time_series, times_words, tone)
 
 warnings.filterwarnings("ignore", category=RuntimeWarning)
 MAX_CATS = 20
@@ -118,8 +119,10 @@ def trend_insights(s: pd.Series, grain: str, mlabel: str, pct_fmt: bool, partial
     gname = GRAIN_NAME[grain]
     first, last = full.iloc[0], full.iloc[-1]
     ch = pct(last, first)
+    # rates move in percentage points ("up 0.6 percentage points"), amounts in % ("up 124.0% (about 2.2 times)")
+    moved = pts_words(last - first) if pct_fmt else fmt_change(ch) + times_words(ch)
     out.append(f"{mlabel} moved from {b(fmt(first, pct_fmt))} ({period_label(full.index[0], grain)}) to "
-               f"{b(fmt(last, pct_fmt))} ({period_label(full.index[-1], grain)}) — {b(fmt_change(ch))}.")
+               f"{b(fmt(last, pct_fmt))} ({period_label(full.index[-1], grain)}): {moved}.")
     pk, tr = full.idxmax(), full.idxmin()
     out.append(f"Peak {gname}: {b(period_label(pk, grain))} at {fmt(full.max(), pct_fmt)}; "
                f"lowest: {b(period_label(tr, grain))} at {fmt(full.min(), pct_fmt)}.")
@@ -127,7 +130,10 @@ def trend_insights(s: pd.Series, grain: str, mlabel: str, pct_fmt: bool, partial
     if tr is not None:
         direction = "upward" if tr.slope > 0 else "downward"
         strength = "steady" if tr.p_value < 0.05 else ("moderate" if tr.p_value < 0.2 else "noisy, weak")
-        out.append(f"Overall a {strength} {direction} trend: about {b(f'{tr.pct_per_period:+.1%}')} per {gname}"
+        out.append(f"Overall a {strength} {direction} trend: "
+                   + (tone(f"{'up' if tr.slope > 0 else 'down'} about {abs(tr.slope) * 100:.2f} percentage points a {gname}", sentiment(tr.slope))
+                      if pct_fmt else
+                      tone(f"{'up' if tr.pct_per_period > 0 else 'down'} about {abs(tr.pct_per_period):.1%} a {gname}", sentiment(tr.pct_per_period)))
                    + (", after taking out the seasonal pattern" if tr.deseasonalised else "")
                    + (" (outlier-resistant slope; statistically significant)." if tr.p_value < 0.05
                       else " (outlier-resistant slope; not statistically significant — read it as a tendency)."))
@@ -142,20 +148,22 @@ def trend_insights(s: pd.Series, grain: str, mlabel: str, pct_fmt: bool, partial
         m = pct(recent, prev)
         if m is not None:
             word = "accelerating" if m > 0.05 else ("slowing" if m < -0.05 else "flat")
-            out.append(f"Momentum: the last {k} {gname}s average {fmt(recent, pct_fmt)}, {fmt_change(m)} vs the {k} before ({word}).")
+            out.append(f"Momentum: the last {k} {gname}s average {fmt(recent, pct_fmt)}, "
+                       f"{pts_words(recent - prev) if pct_fmt else fmt_change(m)} on the {k} before ({word}).")
     if grain == "M" and len(full) >= 24:
         by_m = full.groupby(full.index.month).mean()
         hi, lo = by_m.idxmax(), by_m.idxmin()
         lift = pct(by_m.max(), by_m.mean())
         if lift and lift > 0.1:
             out.append(f"Seasonality: {b(pd.Timestamp(2000, hi, 1).strftime('%B'))} is typically strongest "
-                       f"({fmt_change(lift)} above an average month); {pd.Timestamp(2000, lo, 1).strftime('%B')} is weakest.")
+                       f"({b(f'{lift:.0%}')} above an average month); {pd.Timestamp(2000, lo, 1).strftime('%B')} is weakest.")
     if len(full) >= 3:
-        d = full.pct_change().replace([np.inf, -np.inf], np.nan).dropna()
+        d = (full.diff() if pct_fmt else full.pct_change()).replace([np.inf, -np.inf], np.nan).dropna()
         if len(d):
             j = d.idxmax()
-            if d.max() > 0.15:
-                out.append(f"Biggest jump: {b(period_label(j, grain))} ({fmt_change(d.max())} vs the previous {gname}).")
+            if d.max() > (0.01 if pct_fmt else 0.15):
+                out.append(f"Biggest jump: {b(period_label(j, grain))} "
+                           f"({pts_words(d.max()) if pct_fmt else fmt_change(d.max())} on the previous {gname}).")
     if partial:
         out.append(f"Note: {period_label(s.index[-1], grain)} looks incomplete (data ends {s.index[-1].strftime('%d %b')}…), so it is excluded from the change figures.")
     return out
@@ -164,7 +172,17 @@ def trend_insights(s: pd.Series, grain: str, mlabel: str, pct_fmt: bool, partial
 # ================================================================== intents
 def run(plan, table, catalog) -> Result:
     fn = INTENT_FN.get(plan.intent, do_overview)
-    return fn(plan, table, catalog)
+    # every change in the answer is coloured by whether it is good news for the measure asked about
+    tok = POLARITY.set(polarity_of((plan.measures or [None])[0], table))
+    try:
+        return fn(plan, table, catalog)
+    finally:
+        POLARITY.reset(tok)
+
+
+def _kpi_delta(ch) -> dict:
+    """A KPI tile's change: plain text plus good/bad for its colour."""
+    return {"delta": fmt_change(ch, mark=False), "delta_dir": sentiment(ch)}
 
 
 def do_help(plan, table, catalog) -> Result:
@@ -248,8 +266,7 @@ def do_aggregate(plan, table, catalog) -> Result:
             ch = pct(full.iloc[-1], full.iloc[-2])
             r.insights.append(f"Latest full {GRAIN_NAME[grain]} ({period_label(full.index[-1], grain)}): "
                               f"{b(fmt(full.iloc[-1]))}, {fmt_change(ch)} vs the previous {GRAIN_NAME[grain]}.")
-            r.kpis[0]["delta"] = fmt_change(ch)
-            r.kpis[0]["delta_dir"] = "up" if (ch or 0) > 0 else "down"
+            r.kpis[0].update(_kpi_delta(ch))
         r.charts.append(line_chart(f"{measure_label(m0, agg0)} by {GRAIN_NAME[grain]}",
                                    [period_label(i, grain) for i in s.index],
                                    [{"name": measure_label(m0, agg0), "data": _clean(s.values)}]))
@@ -411,7 +428,7 @@ def do_trend(plan, table, catalog) -> Result:
             r.insights.append(f"Fastest growing {dim}: {b(fast[0])} ({fmt_change(fast[1])} start→end); slowest: {b(slow[0])} ({fmt_change(slow[1])}).")
     r.kpis = [{"label": f"Latest {GRAIN_NAME[grain]}", "value": fmt(full.iloc[-1], pf), "sub": period_label(full.index[-1], grain)},
               {"label": f"{GRAIN_NAME[grain].title()}ly average", "value": fmt(full.mean(), pf)},
-              {"label": "Change over period", "value": fmt_change(ch), "delta_dir": direction}]
+              {"label": "Change over period", "value": fmt_change(ch, mark=False), "delta_dir": sentiment(ch)}]
     r.table = df_to_table(pd.DataFrame({GRAIN_NAME[grain].title(): labels, mlabel: _clean(s.values)}))
     return r
 
@@ -485,14 +502,13 @@ def do_compare(plan, table, catalog) -> Result:
     if what in ("year", "period"):
         ch = pct(v2, v1)
         r.headline = f"{mlabel}: {b(n2)} is {b(fmt_change(ch))} vs {b(n1)} ({fmt(v2, pf)} vs {fmt(v1, pf)})."
-        r.kpis[-1]["delta"] = fmt_change(ch)
-        r.kpis[-1]["delta_dir"] = "up" if (ch or 0) > 0 else "down"
+        r.kpis[-1].update(_kpi_delta(ch))
     else:
         hi = max(vals, key=lambda t: t[1])
         lo = min(vals, key=lambda t: t[1])
         diff = pct(hi[1], lo[1])
         r.headline = f"{b(hi[0])} beats {b(lo[0])} on {mlabel.lower()} by {b(fmt(hi[1] - lo[1], pf))}" + \
-                     (f" ({diff:.0%} higher)." if diff is not None else ".")
+                     (f" ({diff:.0%} higher)." if diff is not None and abs(diff) < 10 else ".")
     r.charts.append(bar_chart(f"{mlabel} by {what}", [n for n, _ in vals], [v for _, v in vals], mlabel, horizontal=False, pct_fmt=pf))
     # secondary metrics side by side
     others = [x for x in prof["measures"] if x != m][:3]
@@ -507,7 +523,7 @@ def do_compare(plan, table, catalog) -> Result:
         ov = [(n, g[o].mean() if po else g[o].sum()) for n, g in groups if len(g)]
         if len(ov) >= 2:
             c = pct(ov[-1][1], ov[0][1])
-            r.insights.append(f"On {'avg ' if po else ''}{o}: {ov[-1][0]} {fmt(ov[-1][1], po)} vs {ov[0][0]} {fmt(ov[0][1], po)} ({fmt_change(c)}).")
+            r.insights.append(f"On {'avg ' if po else ''}{o}: {ov[-1][0]} {fmt(ov[-1][1], po)} vs {ov[0][0]} {fmt(ov[0][1], po)} ({fmt_change(c, polarity_of(o, table))}).")
     # how each group trends
     if dc and what != "period":
         grain = "M" if what == "year" else auto_grain(pd.concat([g[dc] for _, g in groups]))
@@ -822,8 +838,7 @@ def do_forecast(plan, table, catalog) -> Result:
         r.headline = f"Forecast: {b(fmt(nxt))} {mlabel.lower()} over the next {unit} " \
                      f"({fmt_change(ch)} vs the previous {unit})."
     acc = f"{max(0.0, 1 - res.wape):.0%}" if res.wape is not None else "–"
-    r.kpis = [{"label": f"Next {unit} ({word.lower()})", "value": fmt(nxt), "delta": fmt_change(yoy if res.seasonal_used and yoy is not None else ch),
-               "delta_dir": "up" if ((yoy if res.seasonal_used and yoy is not None else ch) or 0) > 0 else "down"},
+    r.kpis = [{"label": f"Next {unit} ({word.lower()})", "value": fmt(nxt), **_kpi_delta(yoy if res.seasonal_used and yoy is not None else ch)},
               {"label": f"Next {gname}", "value": fmt(pred[0]), "sub": period_label(fut[0], grain)},
               {"label": "Backtest accuracy", "value": acc,
                "sub": f"tested on last {res.backtests} {gname}s" if res.backtests else "not enough history to test"}]
@@ -889,7 +904,7 @@ def do_overview(plan, table, catalog) -> Result:
                                     "date_col": t.profile["dates"][0] if t.profile["dates"] else None})
             sr = _table_overview(sub, t, compact=True)
             short = n.split(" / ")[-1].split(" - ")[-1] if n != plan.group else n
-            r.insights.append(f"**{short}** — " + sr.headline.replace("**", "").split(": ", 1)[-1])
+            r.insights.append(f"**{short}** — " + strip_marks(sr.headline).split(": ", 1)[-1])
             r.insights += sr.insights[:2]
             if sr.charts:
                 c = dict(sr.charts[0])

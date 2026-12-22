@@ -19,9 +19,9 @@ from fastapi.responses import HTMLResponse, FileResponse, JSONResponse, Streamin
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import agent, auth, connmgr, llm, scheduler, sources, store
+from . import i18n, agent, auth, connmgr, llm, scheduler, sources, store
 from .analytics import predict, pulse
-from .analytics.common import Result, apply_filters, period_label
+from .analytics.common import Result, apply_filters, chart_caption, period_label, polarity_of
 from .analytics.engine import run
 from .catalog import catalog
 from .nlu.intent_model import INTENTS, model
@@ -124,23 +124,26 @@ def warm_up():
         log.warning("warm-up failed: %s", traceback.format_exc())
 
 
+_ASSET = {"key": None, "v": ""}
+
+
 def _asset_version() -> str:
+    """Changes whenever a .js or .css file changes, so browsers never keep a stale copy (even without a restart)."""
     import hashlib
-    h = hashlib.md5()
-    for root, _, files in os.walk(STATIC):
-        for f in sorted(files):
-            if f.endswith((".js", ".css")):
-                h.update(open(os.path.join(root, f), "rb").read())
-    return h.hexdigest()[:10]
-
-
-ASSET_V = _asset_version()
+    files = sorted(os.path.join(root, f) for root, _, fs in os.walk(STATIC) for f in fs if f.endswith((".js", ".css")))
+    key = tuple((f, os.stat(f).st_mtime_ns, os.stat(f).st_size) for f in files)
+    if key != _ASSET["key"]:
+        h = hashlib.md5()
+        for f in files:
+            h.update(open(f, "rb").read())
+        _ASSET.update(key=key, v=h.hexdigest()[:10])
+    return _ASSET["v"]
 
 
 def _versioned(name: str) -> HTMLResponse:
     html = open(os.path.join(STATIC, name), encoding="utf-8").read()
     for a in ("style.css", "render.js", "app.js", "agent.js", "predict.js", "admin.js", "motion.js"):
-        html = html.replace(f"/static/{a}\"", f"/static/{a}?v={ASSET_V}\"")
+        html = html.replace(f"/static/{a}\"", f"/static/{a}?v={_asset_version()}\"")
     return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
 
 
@@ -177,6 +180,35 @@ async def access_gate(request, call_next):
         return await call_next(request)
     finally:
         auth.CURRENT.reset(token)
+
+
+def _same_origin(request) -> bool:
+    """A write must come from this app's own pages: the browser's Origin (or Referer) must match our host."""
+    src = request.headers.get("origin") or request.headers.get("referer")
+    if not src:
+        return True                      # not a browser cross-site request (curl, server-to-server, tests)
+    from urllib.parse import urlsplit
+    host = request.headers.get("x-forwarded-host") or request.headers.get("host") or ""
+    return urlsplit(src).netloc.lower() == host.lower()
+
+
+@app.middleware("http")
+async def protect(request, call_next):
+    path = request.url.path
+    if request.method not in ("GET", "HEAD", "OPTIONS") and path.startswith("/api/") and not _same_origin(request):
+        return _deny(403, "This request came from another website, so it was blocked.")
+    resp = await call_next(request)
+    h = resp.headers
+    h.setdefault("X-Content-Type-Options", "nosniff")
+    h.setdefault("Referrer-Policy", "same-origin")         # invite and reset links never leak to other sites
+    h.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+    if not path.startswith(("/s/", "/api/share/")):           # shared insights may be embedded; the app itself may not
+        h.setdefault("X-Frame-Options", "SAMEORIGIN")
+    if request.headers.get("x-forwarded-proto") == "https" or request.url.scheme == "https":
+        h.setdefault("Strict-Transport-Security", "max-age=31536000")
+    if path.startswith("/api/auth/"):
+        h["Cache-Control"] = "no-store"
+    return resp
 
 
 @app.middleware("http")
@@ -523,6 +555,15 @@ def run_question(question: str, table_hint: str | None = None, scope_sel: list |
     if table is not None:
         interp["source"] = catalog.sources.get(table.source_id).name if table.source_id in catalog.sources else None
     out["interpretation"] = interp
+    # every chart gets a written reading of it, coloured by whether the change is good for this measure
+    pol = polarity_of((plan.measures or [None])[0], table)
+    out["higher_is_better"] = pol > 0
+    for ch in out.get("charts") or []:
+        if not ch.get("caption"):
+            try:
+                ch["caption"] = chart_caption(ch, pol)
+            except Exception:  # noqa: BLE001
+                ch["caption"] = ""
     try:
         p = pulse_for_answer(plan, table, question)
         if p:
@@ -600,6 +641,42 @@ def ai_summary(r: SummaryReq):
     except llm.AIError as e:
         # 503 = the AI account is unusable right now (bad key / no credits): the app stops asking until it's fixed
         raise HTTPException(503 if e.status in llm.ACCOUNT_ERRORS else 502, str(e)) from e
+
+
+class TranslateReq(BaseModel):
+    texts: list[str]
+    lang: str
+    ai_model: str | None = None
+
+
+@app.post("/api/translate")
+def translate_texts(r: TranslateReq):
+    """Insight text in Bengali or Hindi.
+
+    The built-in translator (app/i18n.py) covers every sentence the analysis engine writes and needs no AI. Text it has
+    no pattern for, mostly what Claude itself wrote, goes to Claude when Claude is configured and otherwise stays in
+    English. Every translation, from either source, must keep each figure and good/bad colour unchanged."""
+    if r.lang not in i18n.LANGS:
+        raise HTTPException(400, "Choose Bengali (bn) or Hindi (hi).")
+    texts = [str(t)[:2000] for t in r.texts[:200]]
+    if sum(len(t) for t in texts) > 60000:
+        raise HTTPException(413, "Too much text to translate at once.")
+    built, _ = i18n.translate(texts, r.lang)
+    out = [b if b is not None and llm._faithful(t, b) else None for t, b in zip(texts, built)]
+    left = [i for i, t in enumerate(out) if t is None and texts[i].strip()]
+    used_ai = None
+    if left and llm.enabled():
+        try:
+            ai = llm.translate([texts[i] for i in left], r.lang, model=llm.allowed_model(r.ai_model))
+            for i, t in zip(left, ai["texts"]):
+                if t != texts[i]:
+                    out[i] = t
+            used_ai = ai.get("model")
+        except llm.AIError as e:                       # Claude unavailable: those sentences simply stay in English
+            log.warning("translation by Claude failed: %s", e)
+    kept = sum(1 for i, t in enumerate(out) if t is None and texts[i].strip())
+    return {"texts": [t if t is not None else texts[i] for i, t in enumerate(out)], "lang": r.lang,
+            "kept_english": kept, "built_in": len(texts) - len(left), "ai_model": used_ai}
 
 
 # ================================================================== streaming (Server-Sent Events)
@@ -836,7 +913,8 @@ def metrics(grain: str | None = None, compare: str = "prev"):
             continue
         out.append({k: a[k] for k in ("metric", "value_fmt", "delta_fmt", "pct_fmt", "sentiment", "period_label",
                                       "compare_label", "spark", "headline", "grain", "allowed_grains", "complete", "pct")}
-                   | {"top_insight": next((c for c in a["cards"] if c["type"] != "pop"), None)})
+                   | {"top_insight": next((c for c in a["cards"] if c["type"] != "pop"), None),
+                      "story": next((c["text"] for c in a["cards"] if c["type"] == "pop"), a.get("headline", ""))})
     return clean({"metrics": out})
 
 
@@ -1063,7 +1141,11 @@ class SetupReq(BaseModel):
     code: str
     email: str
     name: str = ""
-    password: str
+
+
+class SetupCodeReq(BaseModel):
+    email: str
+    name: str = ""
 
 
 class AcceptReq(BaseModel):
@@ -1088,36 +1170,77 @@ def _with_session(payload: dict, uid: str, request: Request) -> JSONResponse:
 def auth_me():
     u = auth.current()
     st = auth.get_settings()
+    pend = auth.pending_admin()
     return {"enabled": auth.enabled(), "user": auth.public(u), "setup_needed": not auth.enabled(),
+            "pending_admin": {"name": pend["name"], "email": pend["email"]} if pend else None,
             "persistent": auth.persistent(),
             "can": {"edit": auth.can("editor"), "admin": auth.can("admin") and auth.enabled(),
                     "public_links": auth.can_public_link(), "share_people": auth.enabled() and auth.can_share_people()},
             "settings": st if (u and u["role"] == "admin") else None}
 
 
-@app.post("/api/auth/setup")
-def auth_setup(r: SetupReq, request: Request):
+def _ip(request: Request) -> str:
+    return request.client.host if request.client else ""
+
+
+@app.get("/api/auth/setup")
+def auth_setup_info():
+    """What the setup screen needs to say: where a generated code will go."""
+    owners = auth.owner_emails()
+    return {"needed": not auth.enabled(), "email_codes": bool(owners) and auth.email_ready(),
+            "restricted": bool(owners)}
+
+
+@app.post("/api/auth/setup/code")
+def auth_setup_code(r: SetupCodeReq, request: Request):
+    """Step 1: the app generates a one-time setup code and sends it where only the deployment's owner can read it."""
     if auth.enabled():
         raise HTTPException(400, "This workspace already has an admin. Sign in instead.")
-    if not hmac_eq(r.code.strip(), auth.SETUP_CODE):
-        auth.note_failure("setup")
-        raise HTTPException(403, "That setup code isn't right. It's in the server log (Render → Logs → \"setup code\").")
-    if auth.throttled("setup"):
-        raise HTTPException(429, "Too many attempts. Wait 10 minutes.")
-    bad = auth.password_problem(r.password)
-    if bad:
-        raise HTTPException(400, bad)
+    key = f"setupcode|{_ip(request)}"
+    if auth.throttled(key, 5, 3600):
+        raise HTTPException(429, "Too many setup codes requested. Wait an hour and try again.")
+    if auth.owner_emails() and not auth.is_owner_email(r.email):
+        auth.note_failure(key)
+        raise HTTPException(403, "This workspace can only be set up by its owner's e-mail address (set in IE_ADMIN_EMAILS on the server).")
     try:
-        u, _ = auth.create_user(r.email, r.name, "admin", password=r.password)
+        code = auth.new_setup_code(r.email, r.name)
     except ValueError as e:
         raise HTTPException(400, str(e))
-    auth.log_event("workspace.secured", f"first admin {u['email']}", actor=u["email"])
-    return _with_session({"user": auth.public(u)}, u["id"], request)
+    except PermissionError as e:
+        raise HTTPException(429, str(e))
+    auth.note_failure(key)                                   # counts towards the hourly limit
+    email = auth._norm_email(r.email)
+    sent = auth.is_owner_email(email) and _send_mail(
+        email, "Your Data Insights setup code",
+        f"Your setup code is {code}\n\nEnter it on the Secure this workspace screen to make {r.name or email} the first admin.\n"
+        f"It works once and expires in {auth.SETUP_TTL // 60} minutes. If you didn't ask for it, ignore this e-mail.\n")
+    if not sent:
+        log.warning("SETUP CODE for %s: %s (works once, expires in %d minutes)", email, code, auth.SETUP_TTL // 60)
+    auth.log_event("workspace.setup_code", f"for {email}, sent by {'e-mail' if sent else 'server log'}", actor="setup")
+    return {"sent_to": "email" if sent else "log", "expires_in": auth.SETUP_TTL}
 
 
-def hmac_eq(a: str, b: str) -> bool:
-    import hmac as _h
-    return _h.compare_digest(a.encode(), b.encode())
+@app.post("/api/auth/setup")
+def auth_setup(r: SetupReq, request: Request):
+    """Step 2: a valid setup code names the first admin, who gets a link to create their own password."""
+    if auth.enabled():
+        raise HTTPException(400, "This workspace already has an admin. Sign in instead.")
+    key = f"setup|{_ip(request)}"
+    if auth.throttled(key, 10, 900):                        # checked before the code, so guesses are always limited
+        raise HTTPException(429, "Too many attempts. Wait 15 minutes.")
+    try:
+        entry = auth.use_setup_code(r.email, r.code)
+    except PermissionError as e:
+        auth.note_failure(key)
+        raise HTTPException(403, str(e))
+    try:
+        u, token = auth.start_setup(r.email, r.name or entry.get("name", ""))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    url = _invite_url(request, token)
+    sent = _send_invite(u["email"], url, u["name"], first_admin=True)
+    auth.log_event("workspace.setup", f"first admin {u['email']} invited", actor="setup")
+    return clean({"user": auth.public(u), "invite_url": url, "emailed": sent})
 
 
 @app.post("/api/auth/login")
@@ -1148,14 +1271,15 @@ def auth_invite(token: str):
 
 @app.post("/api/auth/accept")
 def auth_accept(r: AcceptReq, request: Request):
-    bad = auth.password_problem(r.password)
+    who = auth.user_for_invite(r.token)
+    bad = auth.password_problem(r.password, who["email"] if who else None)
     if bad:
         raise HTTPException(400, bad)
     try:
         u = auth.accept_invite(r.token, r.password, r.name)
     except ValueError as e:
         raise HTTPException(400, str(e))
-    auth.log_event("invite.accepted", "", actor=u["email"])
+    auth.log_event("workspace.secured" if u.get("invited_by") == "setup" else "invite.accepted", "", actor=u["email"])
     return _with_session({"user": auth.public(u)}, u["id"], request)
 
 
@@ -1164,9 +1288,15 @@ def auth_password(r: PasswordReq):
     u = auth.current()
     if not u:
         raise HTTPException(401, "Sign in first.")
+    key = f"pwchange|{u['id']}"
+    if auth.throttled(key, 5, 900):
+        raise HTTPException(429, "Too many attempts. Wait 15 minutes and try again.")
     if not auth.check_password(r.current, u.get("password")):
+        auth.note_failure(key)
         raise HTTPException(400, "Your current password isn't right.")
-    bad = auth.password_problem(r.new)
+    if r.current == r.new:
+        raise HTTPException(400, "Choose a password different from your current one.")
+    bad = auth.password_problem(r.new, u["email"])
     if bad:
         raise HTTPException(400, bad)
     auth.update_user(u["id"], password=r.new)
@@ -1198,19 +1328,17 @@ def _invite_url(request: Request, token: str) -> str:
     return f"{base.rstrip('/')}/?invite={token}"
 
 
-def _send_invite(email: str, url: str, name: str):
+def _send_mail(to: str, subject: str, body: str) -> bool:
     if not scheduler.smtp_configured():
         return False
     try:
         import smtplib
         from email.message import EmailMessage
-        me = auth.current()
         msg = EmailMessage()
-        msg["Subject"] = "You're invited to Data Insights powered by Halsa"
+        msg["Subject"] = subject
         msg["From"] = os.environ.get("SMTP_FROM") or os.environ.get("SMTP_USER", "insights@localhost")
-        msg["To"] = email
-        msg.set_content(f"Hi {name},\n\n{me['name'] if me else 'An admin'} invited you to Data Insights powered by Halsa.\n"
-                        f"Set your password here (the link works for {auth.INVITE_DAYS} days):\n{url}\n")
+        msg["To"] = to
+        msg.set_content(body)
         with smtplib.SMTP(os.environ["SMTP_HOST"], int(os.environ.get("SMTP_PORT", 587)), timeout=30) as smtp:
             smtp.starttls()
             if os.environ.get("SMTP_USER"):
@@ -1218,8 +1346,17 @@ def _send_invite(email: str, url: str, name: str):
             smtp.send_message(msg)
         return True
     except Exception:  # noqa: BLE001
-        log.warning("invite e-mail failed: %s", traceback.format_exc())
+        log.warning("e-mail to %s failed: %s", to, traceback.format_exc())
         return False
+
+
+def _send_invite(email: str, url: str, name: str, first_admin: bool = False):
+    me = auth.current()
+    intro = ("You've been made the first admin of Data Insights powered by Halsa." if first_admin else
+             f"{me['name'] if me else 'An admin'} invited you to Data Insights powered by Halsa.")
+    return _send_mail(email, "You're invited to Data Insights powered by Halsa",
+                      f"Hi {name},\n\n{intro}\n"
+                      f"Create your password here (the link works once, for {auth.INVITE_DAYS} days):\n{url}\n")
 
 
 @app.get("/api/admin/users")

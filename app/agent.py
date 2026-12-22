@@ -22,6 +22,7 @@ import uuid
 
 from . import llm
 from .analytics import ml, predict
+from .analytics.common import strip_marks
 
 log = logging.getLogger("insight-engine.agent")
 MAX_STEPS = 10
@@ -290,7 +291,7 @@ def _summary_of(result: dict) -> str:
     if f:
         return f[0]
     if result.get("headline"):
-        return re.sub(r"\*\*", "", str(result["headline"]))
+        return strip_marks(result["headline"])
     if result.get("tables"):
         return f"{len(result['tables'])} table(s) in scope"
     return "done"
@@ -409,7 +410,7 @@ def _claude_loop(job: dict, box: Toolbox, question: str, model: str | None) -> d
         for tu, st, r in zip(uses, steps, outs):
             st.update(state="error" if r.get("error") else "done", summary=_summary_of(r))
             results.append({"type": "tool_result", "tool_use_id": tu["id"],
-                            "content": json.dumps(ml_clean(_strip_for_model(r)), default=str)[:9000]})
+                            "content": strip_marks(json.dumps(ml_clean(_strip_for_model(r)), default=str))[:9000]})
         msgs.append({"role": "user", "content": results})
     raise llm.AIError("The agent did not finish its brief.")
 
