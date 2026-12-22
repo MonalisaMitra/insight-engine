@@ -8,15 +8,65 @@ const TZ = Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Kolkata";
 /* ================================================================ utils */
 function lsGet(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch { return d; } }
 function lsSet(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); return true; } catch { return false; } }
-function me() { return lsGet("ie.user", null); }
+/* signed-in session: {enabled, user, can, settings} from /api/auth/me */
+let SESSION = { enabled: false, user: null, can: { edit: true, admin: false, public_links: true, share_people: false } };
+function me() { return SESSION.enabled ? SESSION.user : lsGet("ie.user", null); }
 async function api(path, opts = {}) {
-  const u = me();
+  const u = SESSION.enabled ? null : me();
   opts.headers = { ...(opts.headers || {}), ...(u ? { "X-User": u.email || u.name } : {}) };
+  opts.credentials = "same-origin";
   const res = await fetch(path, opts);
   if ((res.headers.get("content-type") || "").includes("spreadsheet")) return res;
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) { const err = new Error(data.detail || res.statusText); err.status = res.status; throw err; }
+  if (!res.ok) {
+    if (res.status === 401 && data.auth && window.showAuthScreen) showAuthScreen("login");
+    const err = new Error(data.detail || res.statusText); err.status = res.status; throw err;
+  }
   return data;
+}
+/* POST that reads a Server-Sent Events stream: calls on[event](data) for each piece, resolves with the "done" payload.
+   If streaming isn't possible (old proxy, network hiccup before anything arrived) it falls back to the plain endpoint. */
+async function streamPost(path, body, on = {}, fallback = null) {
+  let res, got = false;
+  try {
+    res = await fetch(path, { method: "POST", credentials: "same-origin", body: JSON.stringify(body),
+      headers: { "Content-Type": "application/json", Accept: "text/event-stream", ...(!SESSION.enabled && me() ? { "X-User": me().email || me().name } : {}) } });
+  } catch (e) { if (fallback) return post(fallback, body); throw e; }
+  if (!res.ok || !(res.headers.get("content-type") || "").includes("event-stream")) {
+    const data = await res.json().catch(() => ({}));
+    if (res.status === 401 && data.auth && window.showAuthScreen) showAuthScreen("login");
+    if (res.status === 404 && fallback) return post(fallback, body);
+    const err = new Error(data.detail || res.statusText); err.status = res.status; throw err;
+  }
+  const reader = res.body.getReader(), dec = new TextDecoder();
+  let buf = "";
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let cut;
+      while ((cut = buf.indexOf("\n\n")) >= 0) {
+        const chunk = buf.slice(0, cut); buf = buf.slice(cut + 2);
+        let ev = "message", data = "";
+        for (const line of chunk.split("\n")) {
+          if (line.startsWith("event:")) ev = line.slice(6).trim();
+          else if (line.startsWith("data:")) data += line.slice(5).trim();
+        }
+        if (!data) continue;
+        got = true;
+        const payload = JSON.parse(data);
+        if (ev === "done") return payload;
+        if (ev === "error") { const err = new Error(payload.detail || "Something went wrong"); err.status = payload.status; throw err; }
+        try { on[ev] && on[ev](payload); } catch (e) { console.warn("stream handler", e); }
+      }
+    }
+  } catch (e) {
+    if (e.status || got || !fallback) throw e;
+    return post(fallback, body);
+  }
+  if (!got && fallback) return post(fallback, body);
+  throw new Error("The connection closed before the answer was finished. Please try again.");
 }
 const post = (path, body, method = "POST") => api(path, { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
 function toast(msg, ms = 2600) {
@@ -69,6 +119,7 @@ function renderUser() {
   $("#avatarBtn").title = u ? `${u.name || ""} ${u.email ? "<" + u.email + ">" : ""}`.trim() : "Your profile";
 }
 function askProfile(force = false) {
+  if (SESSION.enabled) return;     // real accounts: name and e-mail come from the signed-in user
   const u = me() || {};
   if (u.name && !force) return;
   if (!force) $("#modal").dataset.locked = "1";
@@ -92,10 +143,12 @@ function askProfile(force = false) {
 }
 $("#avatarBtn").onclick = (e) => {
   e.stopPropagation();
+  if (SESSION.enabled && window.accountMenu) return accountMenu();
   const u = me() || {};
   const pop = $("#avatarPop");
   pop.innerHTML = `<div class="pop-head"><b>${esc(u.name || "Guest")}</b><div class="muted">${esc(u.email || "")}</div></div>
-    <button type="button" id="editProf">Edit profile</button><button type="button" id="signOut">Sign out</button>`;
+    <button type="button" id="editProf">Edit profile</button><button type="button" id="secureWs">Secure this workspace</button><button type="button" id="signOut">Sign out</button>`;
+  setTimeout(() => { const b = $("#secureWs"); if (b) b.onclick = () => { pop.classList.add("hidden"); switchView("admin"); }; });
   pop.classList.toggle("hidden");
   $("#scopePop").classList.add("hidden");
   $("#editProf").onclick = () => { pop.classList.add("hidden"); askProfile(true); };
@@ -113,7 +166,7 @@ document.addEventListener("click", (e) => {
 });
 
 /* ================================================================ views */
-const VIEWS = ["ask", "agent", "predict", "metrics", "library", "schedules", "connections", "wizard"];
+const VIEWS = ["ask", "agent", "predict", "metrics", "library", "schedules", "connections", "wizard", "admin"];
 function switchView(v) {
   const nav = v === "wizard" ? "connections" : v;
   $$("#viewNav button").forEach((b) => b.classList.toggle("active", b.dataset.view === nav));
@@ -127,6 +180,7 @@ function switchView(v) {
   if (v === "ask") { loadSources(); refreshWelcomeChips(); }
   if (v === "agent" && window.initAgentView) initAgentView();
   if (v === "predict" && window.initPredictView) initPredictView();
+  if (v === "admin" && window.initAdminView) initAdminView();
   $("#dock")?.classList.remove("open");
   $$("#dockList .dock-btn").forEach((b) => b.classList.toggle("active", v === "wizard" && b.dataset.type === W.type));
 }
@@ -328,7 +382,9 @@ async function ask(question, forceIntent = null, replace = null) {
   typing.scrollIntoView({ behavior: "smooth", block: "end" });
   try {
     const mode = forceIntent ? "auto" : aiPick === DEEP ? "deep" : aiMode ? "ai" : "auto";
-    const res = await post("/api/ask", { question, session_id: chat.id, table: pinnedTable || null, force_intent: forceIntent, mode, ai_model: pickedModel() });
+    const live = liveAnswer(typing);
+    const res = await streamPost("/api/ask/stream", { question, session_id: chat.id, table: pinnedTable || null, force_intent: forceIntent, mode, ai_model: pickedModel() },
+      { token: (d) => live.token(d.text), step: (d) => live.step(d.question), analysis: (d) => live.analysis(d.question, d.result) }, "/api/ask");
     let idx;
     if (replace) { idx = replace.idx; chat.messages[idx] = { q: question, res: slim(res), t: Date.now() }; }
     else { chat.messages.push({ q: question, res: slim(res), t: Date.now() }); idx = chat.messages.length - 1; }
@@ -378,6 +434,42 @@ function showAiNotice(message) {
   };
 }
 
+/* the "thinking" placeholder, filled in while the answer streams: steps Claude ran, then its words as they're written */
+function liveAnswer(box) {
+  let steps = null, text = null, raw = "", frame = 0;
+  const ensureSteps = () => {
+    if (!steps) {
+      $$(".skel, .skel-row", box).forEach((e) => e.remove());
+      steps = document.createElement("ol"); steps.className = "live-steps"; box.appendChild(steps);
+    }
+    return steps;
+  };
+  return {
+    step(q) {
+      if (text) { text.remove(); text = null; raw = ""; }
+      const li = document.createElement("li"); li.className = "running";
+      li.innerHTML = `<span class="ls-dot"></span><span>${esc(q)}</span><small>running…</small>`;
+      ensureSteps().appendChild(li);
+    },
+    analysis(q, r) {
+      const li = [...ensureSteps().children].reverse().find((x) => x.classList.contains("running"));
+      if (!li) return;
+      li.classList.replace("running", "ok");
+      $("small", li).innerHTML = r && r.headline ? md(r.headline) : "done";
+      if (typeof paintNumbers === "function") paintNumbers(li);
+    },
+    token(t) {
+      if (!text) {
+        $$(".skel, .skel-row", box).forEach((e) => e.remove());
+        text = document.createElement("div"); text.className = "live-text md"; box.appendChild(text);
+        $(".thinking-label", box).lastChild.textContent = " Claude is writing";
+      }
+      raw += t;
+      if (!frame) frame = requestAnimationFrame(() => { frame = 0; text.innerHTML = mdBlock(raw) + '<span class="caret"></span>'; });
+    },
+  };
+}
+
 async function addAiSummary(res, question, card, chat, idx) {
   if (!aiInfo.enabled || aiInfo.blocked || res.ai_answer || res.ai_summary || !res.headline || !res.interpretation) return;
   if (SKIP_SUMMARY.includes(res.interpretation.intent)) return;
@@ -385,8 +477,14 @@ async function addAiSummary(res, question, card, chat, idx) {
   const t0 = Date.now();
   const tick = setInterval(() => { const el = $(".ai-summary .pa-wait", card); if (el) el.textContent = `Writing the insight… ${Math.round((Date.now() - t0) / 1000)}s`; }, 1000);
   try {
+    let shown = false;
     const r = await Promise.race([
-      post("/api/ai/summary", { question, result: slim(res), ai_model: pickedModel() }),
+      streamPost("/api/ai/summary/stream", { question, result: slim(res), ai_model: pickedModel() }, {
+        partial: (d) => {
+          if (!d.summary && !(d.insights || []).length) return;
+          if (!shown) { clearInterval(tick); shown = true; }
+          setAiSummary(card, d.summary || "", d.model || aiInfo.model, d, true);
+        } }, "/api/ai/summary"),
       new Promise((_, no) => setTimeout(() => no(new Error("Claude took more than a minute, so the insight was skipped. The analysis above is complete.")), 60000))]);
     const extra = { insights: r.insights || [], recommendations: r.recommendations || [], risks: r.risks || [], next_questions: r.next_questions || [] };
     clearInterval(tick);
@@ -485,6 +583,7 @@ function answerCard(res, question, idx, opts = {}) {
         b.textContent = "✓ Saved to library"; b.disabled = true; toast("Saved to your library.");
       } else if (act === "schedule") scheduleDialog(question, it.table);
       else if (act === "download") { e.stopPropagation(); b.nextElementSibling.classList.toggle("hidden"); }
+      else if (act === "share" && window.openShareDialog) { openShareDialog(question, res); }
       else if (act === "share") {
         const s = await post("/api/share", { question, title: question, result: res });
         const url = location.origin + s.path;
@@ -668,6 +767,7 @@ async function loadLibrary() {
   list.classList.remove("hidden");
   const { items } = await api("/api/library");
   list.innerHTML = items.length ? "" : `<div class="empty big">Nothing saved yet. Use <b>Save to library</b> under any answer.</div>`;
+  if (window.renderSharedWithMe) await renderSharedWithMe(list);
   for (const it of items) {
     const el = document.createElement("div");
     el.className = "lib-card";
@@ -1145,6 +1245,7 @@ async function refreshModel() {
   try { intents = (await api("/api/model")).intents; } catch {}
 }
 (async function boot() {
+  if (window.loadSession) { const ok = await loadSession(); if (!ok) return; }   // sign-in screen is showing
   renderUser();
   $("#themeBtn").textContent = document.documentElement.dataset.theme === "dark" ? "☀" : "☾";
   applyChartTheme();

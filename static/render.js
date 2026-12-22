@@ -56,10 +56,12 @@ function salvageInsight(text, extra) {
     risks: arr("watch").length ? arr("watch") : arr("risks"), next_questions: arr("next_questions") };
 }
 const INSIGHT_TYPE = { trend: "Trend", driver: "Driver", detractor: "Detractor", outlier: "Unusual", forecast: "Forecast", concentration: "Concentration", risk: "Risk" };
-function setAiSummary(card, text, model, extra = null) {
+function setAiSummary(card, text, model, extra = null, streaming = false) {
   let box = $(".ai-summary", card);
   if (!box) { box = document.createElement("div"); box.className = "ai-summary"; $(".headline", card).after(box); }
   box.classList.remove("ai-error");
+  if (streaming) box.classList.add("live");
+  box.classList.toggle("writing", streaming);
   if (text === null) {
     box.innerHTML = `<div class="pa-top">${aiBadge(model)}<span class="muted small pa-wait">Writing the insight… 0s</span></div>
       <div class="skel" style="height:18px;width:70%;margin:6px 0 14px"></div><div class="pa-cards"><div class="skel" style="height:86px"></div><div class="skel" style="height:86px"></div><div class="skel" style="height:86px"></div></div>`;
@@ -70,7 +72,7 @@ function setAiSummary(card, text, model, extra = null) {
   const pts = (x.insights || []).filter((p) => p && p.title);
   const list = (title, items, cls) => (items && items.length ? `<div class="pa-list ${cls}"><div class="pa-sub">${title}</div><ul>${items.map((i) => `<li>${md(i)}</li>`).join("")}</ul></div>` : "");
   box.innerHTML = `<div class="pa-top">${aiBadge(model)}</div>
-    <p class="pa-headline">${md(x.summary || d.summary || "")}</p>
+    <p class="pa-headline">${md(x.summary || d.summary || "")}${streaming ? '<span class="caret"></span>' : ""}</p>
     ${pts.length ? `<div class="pa-cards">${pts.map((p) => `<div class="pa-card ${esc(p.sentiment || "neutral")}">
         <div class="pa-tag">${esc(INSIGHT_TYPE[p.type] || "Insight")}</div>
         <div class="pa-title">${md(p.title)}</div>${p.value ? `<div class="pa-value">${esc(p.value)}</div>` : ""}

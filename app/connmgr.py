@@ -83,7 +83,11 @@ def unload(cid: str):
 
 
 def scope_ids(selected: list[str] | None = None) -> set[str]:
+    from . import auth
     conns = store.list_connections()
+    allowed = auth.allowed_connections()
+    if allowed is not None:            # users limited to selected connections never see the others
+        conns = [c for c in conns if c["id"] in allowed]
     by_id = {c["id"]: c for c in conns}
     chosen = [by_id[i] for i in (selected or []) if i in by_id] or [c for c in conns if c["use_for_chat"]]
     ids: set[str] = set()

@@ -24,6 +24,7 @@ Environment variables
 """
 from __future__ import annotations
 
+import contextvars
 import json
 import logging
 import os
@@ -156,6 +157,103 @@ def _explain(status: int, body: str, model: str) -> tuple[str, int]:
     return f"Claude returned HTTP {status}: {str(msg)[:300]}", status
 
 
+# A callback that receives live events while Claude is writing ({"type": "text", "text": ...} or
+# {"type": "tool_json", "name": ..., "partial": ...}). Set per request by the streaming endpoints.
+EMIT: contextvars.ContextVar = contextvars.ContextVar("ie_emit", default=None)
+
+
+def partial_json(s: str):
+    """Best-effort parse of an unfinished JSON object (streamed tool input). Returns a dict or None."""
+    s = (s or "").strip()
+    if not s:
+        return None
+    for _ in range(40):
+        stack, in_str, esc = [], False, False
+        for ch in s:
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+            elif ch == '"':
+                in_str = True
+            elif ch in "{[":
+                stack.append(ch)
+            elif ch in "}]" and stack:
+                stack.pop()
+        cand = s + ('"' if in_str else "")
+        cand = re.sub(r"[,:]\s*$", "", cand.rstrip())
+        cand = re.sub(r'(?:,|\{)\s*"[^"]*"\s*$', lambda m: m.group(0)[0] if m.group(0)[0] == "{" else "", cand)
+        cand += "".join("}" if c == "{" else "]" for c in reversed(stack))
+        try:
+            v = json.loads(cand)
+            return v if isinstance(v, dict) else None
+        except json.JSONDecodeError:
+            cut = max(s.rfind(","), s.rfind("{", 0, len(s) - 1), s.rfind("[", 0, len(s) - 1))
+            if cut <= 0:
+                return None
+            s = s[:cut]
+    return None
+
+
+def _stream_call(body: dict, model: str, timeout: float, emit) -> dict:
+    """Messages API with stream=true: forwards text and tool-input deltas to `emit`, returns the full message."""
+    blocks, tool_json, stop, used = {}, {}, None, model
+    with httpx.stream("POST", f"{base_url()}/messages", headers=_headers(), json={**body, "stream": True}, timeout=timeout) as r:
+        if r.status_code != 200:
+            r.read()
+            msg, status = _explain(r.status_code, r.text, model)
+            if r.status_code == 400:
+                log.warning("Claude %s rejected the request (400): %s", model, r.text[:400])
+            raise AIError(msg, status, model)
+        event = None
+        for line in r.iter_lines():
+            if line.startswith("event:"):
+                event = line[6:].strip()
+                continue
+            if not line.startswith("data:"):
+                continue
+            try:
+                d = json.loads(line[5:])
+            except ValueError:
+                continue
+            kind = d.get("type") or event
+            if kind == "message_start":
+                used = (d.get("message") or {}).get("model") or model
+            elif kind == "content_block_start":
+                b = dict(d.get("content_block") or {})
+                if b.get("type") == "text":
+                    b["text"] = b.get("text") or ""
+                blocks[d["index"]] = b
+                if b.get("type") == "tool_use":
+                    tool_json[d["index"]] = ""
+            elif kind == "content_block_delta":
+                delta, i = d.get("delta") or {}, d["index"]
+                if delta.get("type") == "text_delta":
+                    blocks[i]["text"] += delta.get("text", "")
+                    emit({"type": "text", "text": delta.get("text", "")})
+                elif delta.get("type") == "input_json_delta":
+                    tool_json[i] += delta.get("partial_json", "")
+                    emit({"type": "tool_json", "name": blocks[i].get("name"), "partial": tool_json[i]})
+            elif kind == "message_delta":
+                stop = (d.get("delta") or {}).get("stop_reason") or stop
+            elif kind == "error":
+                err = d.get("error") or {}
+                raise AIError(f"Claude stream error: {err.get('message', 'unknown')}", 529 if err.get("type") == "overloaded_error" else 500, model)
+    content = []
+    for i in sorted(blocks):
+        b = blocks[i]
+        if b.get("type") == "tool_use":
+            try:
+                b["input"] = json.loads(tool_json.get(i) or "{}")
+            except ValueError:
+                b["input"] = partial_json(tool_json.get(i) or "") or {}
+        content.append(b)
+    return _parse({"content": content, "stop_reason": stop, "model": used}, model)
+
+
 def _headers() -> dict:
     return {"x-api-key": _key(), "anthropic-version": API_VERSION, "content-type": "application/json"}
 
@@ -179,6 +277,22 @@ def _call(model: str, system: str, messages: list[dict], tools, max_tokens: int,
             if left < 3:
                 break
             timeout = min(timeout, left)
+        emit = EMIT.get()
+        if emit is not None:
+            try:
+                return _stream_call(body, model, timeout, emit)
+            except httpx.TimeoutException:
+                last = AIError(f"Claude ('{model}') didn't answer within {int(timeout)}s.", 408, model)
+                break
+            except httpx.HTTPError as e:
+                last = AIError(f"Couldn't reach Claude with '{model}': {e}", None, model)
+                continue
+            except AIError as e:
+                last = e
+                if e.status not in (500, 502, 503, 504, 529):
+                    break
+                time.sleep(1.5)
+                continue
         try:
             r = httpx.post(f"{base_url()}/messages", headers=_headers(), json=body, timeout=timeout)
         except httpx.TimeoutException:
@@ -513,8 +627,13 @@ def ai_chat(question: str, catalog, run_tool, history: list | None = None, max_c
         for tu in m["tool_uses"]:
             q = str(tu["input"].get("question") or "").strip()
             if q and len(analyses) < max_calls:
+                emit = EMIT.get()
+                if emit:
+                    emit({"type": "step", "question": q})
                 res = run_tool(q)
                 analyses.append((q, res))
+                if emit:
+                    emit({"type": "analysis", "question": q, "result": res})
                 payload = answer_facts(res)
             else:
                 payload = {"error": "No question given or call limit reached."}

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import io
 import logging
+import json
 import os
 import re
 import threading
@@ -13,12 +14,12 @@ import time
 import traceback
 
 import numpy as np
-from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
-from fastapi.responses import HTMLResponse, FileResponse, StreamingResponse
+from fastapi import FastAPI, File, Form, Header, HTTPException, Request, UploadFile
+from fastapi.responses import HTMLResponse, FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import agent, connmgr, llm, scheduler, sources, store
+from . import agent, auth, connmgr, llm, scheduler, sources, store
 from .analytics import predict, pulse
 from .analytics.common import Result, apply_filters, period_label
 from .analytics.engine import run
@@ -34,6 +35,8 @@ STATIC = os.path.join(ROOT, "static")
 
 app = FastAPI(title="Data Insights powered by Halsa", version="4.0")
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
+from fastapi.middleware.gzip import GZipMiddleware  # noqa: E402
+app.add_middleware(GZipMiddleware, minimum_size=1200, compresslevel=5)   # large answers (tables, charts) travel compressed
 SESSIONS: dict[str, dict] = {}
 
 INTENT_LABELS = {
@@ -83,6 +86,9 @@ def friendly(e: Exception) -> str:
 
 
 def user_of(x_user: str | None) -> str:
+    u = auth.current()
+    if u:
+        return u["email"]
     return (x_user or "anonymous").strip()[:200] or "anonymous"
 
 
@@ -95,6 +101,7 @@ def startup():
     if llm.enabled():
         threading.Thread(target=llm.ping, daemon=True).start()
     threading.Thread(target=warm_up, daemon=True).start()
+    auth.announce_setup_code()
 
 
 def warm_up():
@@ -132,9 +139,44 @@ ASSET_V = _asset_version()
 
 def _versioned(name: str) -> HTMLResponse:
     html = open(os.path.join(STATIC, name), encoding="utf-8").read()
-    for a in ("style.css", "render.js", "app.js", "agent.js", "predict.js", "motion.js"):
+    for a in ("style.css", "render.js", "app.js", "agent.js", "predict.js", "admin.js", "motion.js"):
         html = html.replace(f"/static/{a}\"", f"/static/{a}?v={ASSET_V}\"")
     return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
+
+
+# ================================================================== access gate
+PUBLIC_API = ("/api/auth/", "/api/health")
+EDITOR_WRITES = ("/api/connections", "/api/wizard/", "/api/schedules", "/api/model")
+CONN_PATH = re.compile(r"^/api/connections/([^/]+)")
+
+
+def _deny(status: int, msg: str, **extra) -> JSONResponse:
+    return JSONResponse({"detail": msg, **extra}, status_code=status)
+
+
+@app.middleware("http")
+async def access_gate(request, call_next):
+    """Who is signed in, and may they do this? Open mode (no accounts yet) lets everything through."""
+    user = auth.user_from_token(request.cookies.get(auth.COOKIE)) if auth.enabled() else None
+    token = auth.CURRENT.set(user)
+    try:
+        path, method = request.url.path, request.method
+        if path.startswith("/api/") and auth.enabled() and not path.startswith(PUBLIC_API):
+            public_share = method == "GET" and path.startswith("/api/share/") and auth.get_settings()["public_links"] != "off"
+            if not user and not public_share:
+                return _deny(401, "Sign in to continue.", auth=True)
+            if user:
+                if path.startswith("/api/admin/") and user["role"] != "admin":
+                    return _deny(403, "Only admins can do this.")
+                if method != "GET" and path.startswith(EDITOR_WRITES) and not auth.can("editor"):
+                    return _deny(403, "Your role can view and analyse data but not change connections or schedules. Ask an admin for Editor access.")
+                m = CONN_PATH.match(path)
+                allowed = auth.allowed_connections()
+                if m and m.group(1) != "multi" and allowed is not None and m.group(1) not in allowed:
+                    return _deny(403, "You don't have access to this connection.")
+        return await call_next(request)
+    finally:
+        auth.CURRENT.reset(token)
 
 
 @app.middleware("http")
@@ -262,6 +304,8 @@ def save_connection(r: ConnectionReq, x_user: str | None = Header(default=None))
     conn = store.save_connection({"id": r.id, "name": r.name.strip() or sources.SOURCE_TYPES[r.type]["label"],
                                   "type": r.type, "config": cfg, "objects": r.objects, "rules": r.rules,
                                   "use_for_chat": r.use_for_chat, "created_by": user_of(x_user)})
+    auth.grant_connection(conn["id"])
+    auth.log_event("connection.saved", f"{conn['id']} {r.type}")
     if r.upload_id:
         store.move_blobs(r.upload_id, conn["id"])
     elif r.copy_from and not store.get_blobs(conn["id"]):
@@ -291,7 +335,10 @@ def _conn_json(c: dict) -> dict:
 @app.get("/api/connections")
 def list_connections(search: str = "", type: str = "", date_from: float | None = None, date_to: float | None = None):
     out = []
+    allowed = auth.allowed_connections()
     for c in store.list_connections():
+        if allowed is not None and c["id"] not in allowed:
+            continue
         if search and search.lower() not in (c["name"] + " " + c["created_by"] + " " + c["type"]).lower():
             continue
         if type and (c["type"] != type and not (type == "multi" and c["kind"] == "multi")):
@@ -366,16 +413,19 @@ def create_multi(r: MultiReq, x_user: str | None = Header(default=None)):
     c = store.save_connection({"name": r.name or "Multi DB connection", "type": "multi", "kind": "multi",
                                "members": members, "objects": [], "rules": {"combine": r.combine},
                                "use_for_chat": r.use_for_chat, "created_by": user_of(x_user)})
+    auth.grant_connection(c["id"])
     st = connmgr.load_connection(store.get_connection(c["id"], with_config=True))
     return clean({"connection": _conn_json(store.get_connection(c["id"])), "status": st})
 
 
 @app.get("/api/scope")
 def scope():
-    conns = [c for c in store.list_connections() if c["use_for_chat"]]
+    allowed = auth.allowed_connections()
+    visible = [c for c in store.list_connections() if allowed is None or c["id"] in allowed]
+    conns = [c for c in visible if c["use_for_chat"]]
     sc = connmgr.scoped()
     return {"connections": [{"id": c["id"], "name": c["name"], "type": c["type"], "kind": c["kind"]} for c in conns],
-            "tables": len(sc.tables), "all": len(store.list_connections())}
+            "tables": len(sc.tables), "all": len(visible)}
 
 
 @app.get("/api/sources")
@@ -550,6 +600,107 @@ def ai_summary(r: SummaryReq):
     except llm.AIError as e:
         # 503 = the AI account is unusable right now (bad key / no credits): the app stops asking until it's fixed
         raise HTTPException(503 if e.status in llm.ACCOUNT_ERRORS else 502, str(e)) from e
+
+
+# ================================================================== streaming (Server-Sent Events)
+def _sse(event: str, data) -> str:
+    return f"event: {event}\ndata: {json.dumps(clean(data), default=str)}\n\n"
+
+
+def _stream(work, on_event=None):
+    """Runs `work()` in a worker thread with llm.EMIT set; yields SSE chunks as events arrive, then the result.
+    The connection stays open with a heartbeat so proxies don't close it while Claude is thinking."""
+    import contextvars
+    import queue
+    q: queue.Queue = queue.Queue()
+
+    def emit(ev):
+        q.put(("ev", ev))
+
+    def run():
+        llm.EMIT.set(emit)
+        try:
+            q.put(("done", work()))
+        except HTTPException as e:
+            q.put(("error", {"detail": e.detail, "status": e.status_code}))
+        except Exception as e:  # noqa: BLE001
+            log.warning("stream failed: %s", traceback.format_exc())
+            q.put(("error", {"detail": str(e)[:300], "status": 500}))
+    ctx = contextvars.copy_context()
+    threading.Thread(target=lambda: ctx.run(run), daemon=True).start()
+
+    def gen():
+        yield ": stream open\n\n"
+        while True:
+            try:
+                kind, payload = q.get(timeout=10)
+            except Exception:  # noqa: BLE001  (queue.Empty)
+                yield ": keep-alive\n\n"
+                continue
+            if kind == "ev":
+                out = on_event(payload) if on_event else (payload.get("type"), payload)
+                if out:
+                    yield _sse(*out)
+                continue
+            yield _sse(kind, payload)
+            return
+    return StreamingResponse(gen(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+def _slim_analysis(res: dict) -> dict:
+    return {k: res.get(k) for k in ("headline", "kpis", "charts") if res.get(k)} | {"charts": (res.get("charts") or [])[:1]}
+
+
+@app.post("/api/ask/stream")
+def ask_stream(r: AskReq):
+    """Same as /api/ask, sent in pieces: Claude's words as they are written, each analysis as soon as it is ready."""
+    q = r.question.strip()
+    if not q:
+        raise HTTPException(400, "Empty question")
+    mode = r.mode if r.mode in ("auto", "ai", "deep", "engine") else "auto"
+
+    def on_event(ev):
+        if ev["type"] == "text":
+            return "token", {"text": ev["text"]}
+        if ev["type"] == "step":
+            return "step", {"question": ev["question"]}
+        if ev["type"] == "analysis":
+            return "analysis", {"question": ev["question"], "result": _slim_analysis(ev["result"])}
+        return None
+    return _stream(lambda: run_question(q, r.table, r.scope, r.session_id, r.force_intent, mode, r.ai_model), on_event)
+
+
+@app.post("/api/ai/summary/stream")
+def ai_summary_stream(r: SummaryReq):
+    """The insight panel, sent in pieces: the headline first, then each insight card as it is completed."""
+    if not llm.enabled():
+        raise HTTPException(400, "AI is not configured. Set ANTHROPIC_API_KEY.")
+    last = {"t": 0.0, "sig": None}
+
+    def on_event(ev):
+        if ev["type"] != "tool_json":
+            return None
+        now = time.time()
+        if now - last["t"] < 0.15:
+            return None
+        d = llm.partial_json(ev["partial"])
+        if not d:
+            return None
+        shaped = llm._normalise_insight(d)
+        sig = (shaped["summary"][:400], len(shaped["insights"]), tuple(len(x.get("detail", "")) for x in shaped["insights"]),
+               len(shaped["recommendations"]), len(shaped["risks"]))
+        if sig == last["sig"]:
+            return None
+        last.update(t=now, sig=sig)
+        return "partial", shaped
+
+    def work():
+        try:
+            return llm.business_insight(r.question, r.result, model=llm.allowed_model(r.ai_model))
+        except llm.AIError as e:
+            raise HTTPException(503 if e.status in llm.ACCOUNT_ERRORS else 502, str(e)) from e
+    return _stream(work, on_event)
 
 
 # ================================================================== Insights Agent
@@ -736,15 +887,24 @@ def library_add(r: LibraryReq, x_user: str | None = Header(default=None)):
     return {"id": rid}
 
 
+def _mine(item: dict) -> bool:
+    """Library items: your own; before accounts existed everything was shared, so those stay visible."""
+    u = auth.current()
+    if not u:
+        return True
+    owner = item.get("created_by") or ""
+    return owner == u["email"] or "@" not in owner or u["role"] == "admin" and not auth.get_by_email(owner)
+
+
 @app.get("/api/library")
 def library_list():
-    return clean({"items": store.list_library()})
+    return clean({"items": [i for i in store.list_library() if _mine(i)]})
 
 
 @app.get("/api/library/{rid}")
 def library_get(rid: str):
     it = store.get_library(rid)
-    if not it:
+    if not it or not _mine(it):
         raise HTTPException(404, "Not found")
     return clean(it)
 
@@ -752,7 +912,7 @@ def library_get(rid: str):
 @app.post("/api/library/{rid}/refresh")
 def library_refresh(rid: str):
     it = store.get_library(rid)
-    if not it:
+    if not it or not _mine(it):
         raise HTTPException(404, "Not found")
     res = run_question(it["question"], it["table_name"])
     store.update_library_result(rid, res)
@@ -835,8 +995,319 @@ class ShareReq(BaseModel):
 
 @app.post("/api/share")
 def share_add(r: ShareReq, x_user: str | None = Header(default=None)):
+    if not auth.can_public_link():
+        raise HTTPException(403, "Public links are turned off for your role. Share it with people in the workspace instead.")
     sid = store.add_share(r.title or r.question, r.question, r.result, user_of(x_user))
+    auth.log_event("share.link", r.title or r.question)
     return {"id": sid, "path": f"/s/{sid}"}
+
+
+class SharePeopleReq(BaseModel):
+    to: list[str]
+    title: str = ""
+    question: str = ""
+    result: dict
+    message: str = ""
+
+
+@app.post("/api/share/people")
+def share_people(r: SharePeopleReq):
+    if not auth.enabled():
+        raise HTTPException(400, "Sharing with people needs accounts. An admin can set them up under Admin.")
+    if not auth.can_share_people():
+        raise HTTPException(403, "Your admin has turned off sharing for viewers.")
+    valid = {u["id"] for u in auth.list_users() if u["status"] in ("active", "invited")}
+    to = [i for i in r.to if i in valid]
+    if not to:
+        raise HTTPException(400, "Pick at least one person.")
+    n = auth.share_with(to, r.title or r.question, r.question, r.result, r.message)
+    auth.log_event("share.people", f"{r.title or r.question} → {n} people")
+    return {"shared": n}
+
+
+@app.get("/api/inbox")
+def inbox_list():
+    items = auth.my_inbox()
+    return clean({"items": items, "unread": sum(1 for i in items if not i["read_at"])})
+
+
+@app.get("/api/inbox/{iid}")
+def inbox_get(iid: str):
+    it = auth.inbox_item(iid)
+    if not it:
+        raise HTTPException(404, "Not found")
+    auth.mark_read(iid)
+    return clean(it)
+
+
+@app.delete("/api/inbox/{iid}")
+def inbox_delete(iid: str):
+    auth.delete_inbox(iid)
+    return {"ok": True}
+
+
+@app.get("/api/users/directory")
+def directory():
+    me = auth.current()
+    return {"users": [{"id": u["id"], "name": u["name"], "email": u["email"], "role": u["role"], "invited": u["status"] == "invited"}
+                      for u in auth.list_users() if u["status"] in ("active", "invited") and (not me or u["id"] != me["id"])]}
+
+
+# ================================================================== accounts
+class LoginReq(BaseModel):
+    email: str
+    password: str
+
+
+class SetupReq(BaseModel):
+    code: str
+    email: str
+    name: str = ""
+    password: str
+
+
+class AcceptReq(BaseModel):
+    token: str
+    password: str
+    name: str = ""
+
+
+class PasswordReq(BaseModel):
+    current: str
+    new: str
+
+
+def _with_session(payload: dict, uid: str, request: Request) -> JSONResponse:
+    resp = JSONResponse(payload)
+    resp.set_cookie(auth.COOKIE, auth.new_session(uid), max_age=auth.SESSION_DAYS * 86400, httponly=True,
+                    samesite="lax", secure=request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https")
+    return resp
+
+
+@app.get("/api/auth/me")
+def auth_me():
+    u = auth.current()
+    st = auth.get_settings()
+    return {"enabled": auth.enabled(), "user": auth.public(u), "setup_needed": not auth.enabled(),
+            "persistent": auth.persistent(),
+            "can": {"edit": auth.can("editor"), "admin": auth.can("admin") and auth.enabled(),
+                    "public_links": auth.can_public_link(), "share_people": auth.enabled() and auth.can_share_people()},
+            "settings": st if (u and u["role"] == "admin") else None}
+
+
+@app.post("/api/auth/setup")
+def auth_setup(r: SetupReq, request: Request):
+    if auth.enabled():
+        raise HTTPException(400, "This workspace already has an admin. Sign in instead.")
+    if not hmac_eq(r.code.strip(), auth.SETUP_CODE):
+        auth.note_failure("setup")
+        raise HTTPException(403, "That setup code isn't right. It's in the server log (Render → Logs → \"setup code\").")
+    if auth.throttled("setup"):
+        raise HTTPException(429, "Too many attempts. Wait 10 minutes.")
+    bad = auth.password_problem(r.password)
+    if bad:
+        raise HTTPException(400, bad)
+    try:
+        u, _ = auth.create_user(r.email, r.name, "admin", password=r.password)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    auth.log_event("workspace.secured", f"first admin {u['email']}", actor=u["email"])
+    return _with_session({"user": auth.public(u)}, u["id"], request)
+
+
+def hmac_eq(a: str, b: str) -> bool:
+    import hmac as _h
+    return _h.compare_digest(a.encode(), b.encode())
+
+
+@app.post("/api/auth/login")
+def auth_login(r: LoginReq, request: Request):
+    try:
+        u = auth.login(r.email, r.password, request.client.host if request.client else "")
+    except PermissionError as e:
+        raise HTTPException(401, str(e))
+    auth.log_event("signin", "", actor=u["email"])
+    return _with_session({"user": auth.public(u)}, u["id"], request)
+
+
+@app.post("/api/auth/logout")
+def auth_logout(request: Request):
+    auth.end_session(request.cookies.get(auth.COOKIE))
+    resp = JSONResponse({"ok": True})
+    resp.delete_cookie(auth.COOKIE)
+    return resp
+
+
+@app.get("/api/auth/invite/{token}")
+def auth_invite(token: str):
+    u = auth.user_for_invite(token)
+    if not u:
+        raise HTTPException(404, "This invite link is invalid or has expired. Ask your admin for a new one.")
+    return {"email": u["email"], "name": u["name"], "role": u["role"], "status": u["status"]}
+
+
+@app.post("/api/auth/accept")
+def auth_accept(r: AcceptReq, request: Request):
+    bad = auth.password_problem(r.password)
+    if bad:
+        raise HTTPException(400, bad)
+    try:
+        u = auth.accept_invite(r.token, r.password, r.name)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    auth.log_event("invite.accepted", "", actor=u["email"])
+    return _with_session({"user": auth.public(u)}, u["id"], request)
+
+
+@app.post("/api/auth/password")
+def auth_password(r: PasswordReq):
+    u = auth.current()
+    if not u:
+        raise HTTPException(401, "Sign in first.")
+    if not auth.check_password(r.current, u.get("password")):
+        raise HTTPException(400, "Your current password isn't right.")
+    bad = auth.password_problem(r.new)
+    if bad:
+        raise HTTPException(400, bad)
+    auth.update_user(u["id"], password=r.new)
+    auth.log_event("password.changed")
+    return {"ok": True, "signed_out": True}
+
+
+# ================================================================== admin panel
+class InviteReq(BaseModel):
+    email: str
+    name: str = ""
+    role: str = "viewer"
+    data_access: str = "all"
+    connections: list[str] = []
+
+
+class UserPatch(BaseModel):
+    name: str | None = None
+    role: str | None = None
+    status: str | None = None
+    data_access: str | None = None
+    connections: list[str] | None = None
+
+
+def _invite_url(request: Request, token: str) -> str:
+    base = os.environ.get("IE_PUBLIC_URL") or str(request.base_url).rstrip("/")
+    if request.headers.get("x-forwarded-proto") == "https":
+        base = base.replace("http://", "https://")
+    return f"{base.rstrip('/')}/?invite={token}"
+
+
+def _send_invite(email: str, url: str, name: str):
+    if not scheduler.smtp_configured():
+        return False
+    try:
+        import smtplib
+        from email.message import EmailMessage
+        me = auth.current()
+        msg = EmailMessage()
+        msg["Subject"] = "You're invited to Data Insights powered by Halsa"
+        msg["From"] = os.environ.get("SMTP_FROM") or os.environ.get("SMTP_USER", "insights@localhost")
+        msg["To"] = email
+        msg.set_content(f"Hi {name},\n\n{me['name'] if me else 'An admin'} invited you to Data Insights powered by Halsa.\n"
+                        f"Set your password here (the link works for {auth.INVITE_DAYS} days):\n{url}\n")
+        with smtplib.SMTP(os.environ["SMTP_HOST"], int(os.environ.get("SMTP_PORT", 587)), timeout=30) as smtp:
+            smtp.starttls()
+            if os.environ.get("SMTP_USER"):
+                smtp.login(os.environ["SMTP_USER"], os.environ.get("SMTP_PASSWORD", ""))
+            smtp.send_message(msg)
+        return True
+    except Exception:  # noqa: BLE001
+        log.warning("invite e-mail failed: %s", traceback.format_exc())
+        return False
+
+
+@app.get("/api/admin/users")
+def admin_users():
+    conns = {c["id"]: c["name"] for c in store.list_connections()}
+    return clean({"users": auth.list_users(), "connections": [{"id": k, "name": v} for k, v in conns.items()],
+                  "persistent": auth.persistent(), "email_invites": scheduler.smtp_configured()})
+
+
+@app.post("/api/admin/users")
+def admin_invite(r: InviteReq, request: Request):
+    try:
+        u, token = auth.create_user(r.email, r.name, r.role, r.data_access, r.connections, invited_by=auth.actor_label())
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    url = _invite_url(request, token)
+    sent = _send_invite(u["email"], url, u["name"])
+    auth.log_event("user.invited", f"{u['email']} as {u['role']}")
+    return clean({"user": auth.public(u), "invite_url": url, "emailed": sent})
+
+
+@app.patch("/api/admin/users/{uid}")
+def admin_update(uid: str, r: UserPatch):
+    me = auth.current()
+    vals = {k: v for k, v in r.model_dump().items() if v is not None}
+    if vals.get("status") and vals["status"] not in ("active", "disabled"):
+        raise HTTPException(400, "Status must be active or disabled.")
+    target = auth.get_user(uid)
+    if not target:
+        raise HTTPException(404, "No such user.")
+    if vals.get("status") == "active" and target["status"] == "invited":
+        vals.pop("status")                       # an invited user becomes active by accepting the invite
+    try:
+        u = auth.update_user(uid, **vals)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    auth.log_event("user.updated", f"{u['email']}: " + ", ".join(f"{k}={'…' if k == 'connections' else v}" for k, v in vals.items()))
+    return clean({"user": auth.public(u), "self": bool(me and me["id"] == uid)})
+
+
+@app.post("/api/admin/users/{uid}/link")
+def admin_link(uid: str, request: Request):
+    u = auth.get_user(uid)
+    if not u:
+        raise HTTPException(404, "No such user.")
+    token = auth.new_invite(uid)
+    url = _invite_url(request, token)
+    auth.log_event("user.link", f"{u['email']} ({'invite' if u['status'] == 'invited' else 'password reset'})")
+    return {"url": url, "kind": "invite" if u["status"] == "invited" else "reset",
+            "emailed": _send_invite(u["email"], url, u["name"])}
+
+
+@app.delete("/api/admin/users/{uid}")
+def admin_delete(uid: str):
+    me = auth.current()
+    if me and me["id"] == uid:
+        raise HTTPException(400, "You can't remove your own account.")
+    u = auth.get_user(uid)
+    try:
+        auth.delete_user(uid)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    auth.log_event("user.removed", u["email"] if u else uid)
+    return {"ok": True}
+
+
+class SettingsReq(BaseModel):
+    public_links: str | None = None
+    viewers_can_share: bool | None = None
+
+
+@app.put("/api/admin/settings")
+def admin_settings(r: SettingsReq):
+    vals = {}
+    if r.public_links is not None:
+        if r.public_links not in ("off", "editors", "everyone"):
+            raise HTTPException(400, "public_links must be off, editors or everyone.")
+        vals["public_links"] = r.public_links
+    if r.viewers_can_share is not None:
+        vals["viewers_can_share"] = "1" if r.viewers_can_share else "0"
+    auth.set_settings(**vals)
+    auth.log_event("settings.changed", ", ".join(f"{k}={v}" for k, v in vals.items()))
+    return auth.get_settings()
+
+
+@app.get("/api/admin/activity")
+def admin_activity():
+    return clean({"events": auth.recent_audit()})
 
 
 @app.get("/api/share/{sid}")

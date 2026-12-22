@@ -115,6 +115,29 @@ API: `GET /api/predict/forecasts`, `/api/predict/customers`, `/api/predict/growt
 
 `POST /api/agent/run {"question": "optional decision you're facing"}` → `{"job_id"}`, then poll `GET /api/agent/jobs/{job_id}` for `steps` and, when `status` is `done`, the `result` brief.
 
+## Accounts, roles and sharing
+
+Until an admin exists the app is open to anyone with the link. To secure it, open **Admin** and enter the one-time
+**setup code**, which the server prints at start-up (Render → your service → Logs, search for "setup code"; or set
+`IE_ADMIN_SETUP_CODE` yourself). After that everyone signs in.
+
+- **Roles**: Admin (everything plus the admin panel), Editor (manage connections and schedules), Viewer (ask and analyse only).
+- **Data access**: each person sees all connections or only the ones ticked under Admin → Data access.
+- **Invites**: Admin → Invite people creates a one-time link (valid 7 days). If `SMTP_*` is set it is also e-mailed.
+- **Sharing**: Share on any answer sends it to colleagues (they find it under Library → Shared with me) or creates a
+  read-only public link, if Admin → Sharing allows it.
+- **Activity**: sign-ins, invites, role changes and shares are logged under Admin → Activity.
+
+Accounts live in the app database. On Render's free plan the default SQLite file is wiped on every restart, so set
+`DATABASE_URL` to a Postgres database (Neon and Supabase have free tiers) to keep people and shared insights.
+
+## Streaming answers
+
+`POST /api/ask/stream` and `POST /api/ai/summary/stream` return Server-Sent Events: `step` and `analysis` as Claude
+runs each analysis, `token` for its words as they are written, `partial` for the insight panel (headline first, then
+each card), then `done` with the same payload as the non-streaming endpoint. The browser falls back to the plain
+endpoints automatically if a stream can't be opened.
+
 ## Connectors
 
 The wizard shows 10 connectors, each with its logo: **Salesforce, Salesforce Data Cloud, Tableau, Power BI, Excel, CSV, Oracle, SAP HANA, Microsoft SQL Server, Snowflake**. The others in the code stay available for saved connections; change the list with `IE_CONNECTORS=salesforce,tableau,...` (at most 10).
