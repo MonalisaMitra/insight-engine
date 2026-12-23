@@ -13,7 +13,7 @@ from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from zoneinfo import ZoneInfo
 
-from . import store
+from . import auth, connmgr, spaces, store
 from .analytics.common import MARK, strip_marks
 
 log = logging.getLogger("insight-engine")
@@ -94,12 +94,29 @@ def send_email(s: dict, res: dict):
     return f"e-mailed to {len(to)} recipient(s)"
 
 
+def _as_owner(s: dict):
+    """A schedule sees exactly what its owner may see today, not what they could see when they made it."""
+    owner, space = s.get("owner"), s.get("space") or spaces.ORG
+    user = auth.get_user(owner) if owner and owner.startswith("u_") else None
+    if owner and owner.startswith("u_") and (not user or user["status"] != "active"):
+        raise PermissionError("the person who made this schedule no longer has an account")
+    if space.startswith("w_") and not (owner and spaces.role_in(space, owner)):
+        raise PermissionError("the person who made this schedule left the workspace")
+    if space == spaces.ORG and owner and not user:
+        raise PermissionError("this schedule has no owner any more")
+    return spaces.acting_as(owner, space, user)
+
+
 def run_schedule(sid: str, runner) -> dict:
     s = store.get_schedule(sid)
     if not s:
         return {}
     try:
-        res = runner(s["question"], s.get("table_name"), s.get("scope") or None)
+        with _as_owner(s):
+            connmgr.load_space(spaces.SHARED)
+            connmgr.load_space(spaces.current())
+            connmgr.touch(spaces.current())
+            res = runner(s["question"], s.get("table_name"), s.get("scope") or None)
         status = "ok · " + send_email(s, res)
     except Exception as e:  # noqa: BLE001
         log.warning("schedule %s failed: %s", sid, traceback.format_exc())

@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import re
+import time
 
 import httpx
 import pandas as pd
@@ -18,15 +19,20 @@ from . import oauth_connect
 log = logging.getLogger("insight-engine")
 ROW_LIMIT = min(int(os.environ.get("IE_ROW_LIMIT", 200_000)), int(os.environ.get("TABLEAU_ROW_LIMIT", 50_000)))
 MAX_CELLS = int(os.environ.get("TABLEAU_MAX_CELLS", 400_000))     # rows x columns kept per data source; the free 512 MB plan holds this comfortably
+PATIENCE = float(os.environ.get("TABLEAU_SECONDS", 150))             # longest time spent on one data source
 MAX_LIST = 2000
 PROTOCOL = "2025-06-18"
+
+
+class TooSlow(ValueError):
+    pass
 
 
 class Client:
     """The few MCP messages this app needs, over plain HTTP."""
 
     def __init__(self, ref: str):
-        self.ref, self.session, self.n = ref, None, 0
+        self.ref, self.session, self.n, self.seconds = ref, None, 0, 60.0
         self.token = oauth_connect.access(ref, "tableau")["access_token"]
         self.http = httpx.Client(timeout=httpx.Timeout(180, connect=20))
 
@@ -48,7 +54,16 @@ class Client:
             h["MCP-Protocol-Version"] = PROTOCOL
         if self.session:
             h["Mcp-Session-Id"] = self.session
-        return self.http.post(oauth_connect.TABLEAU_MCP, headers=h, json=body)
+        # Tableau keeps a slow answer alive for up to ten minutes with empty messages, so the time limit is ours to keep
+        end = time.time() + self.seconds
+        with self.http.stream("POST", oauth_connect.TABLEAU_MCP, headers=h, json=body, timeout=httpx.Timeout(self.seconds, connect=20)) as r:
+            parts = []
+            for chunk in r.iter_bytes():
+                parts.append(chunk)
+                if time.time() > end:
+                    raise httpx.ReadTimeout("too slow")
+        head = {k: v for k, v in r.headers.items() if k.lower() not in ("content-encoding", "content-length", "transfer-encoding")}
+        return httpx.Response(r.status_code, headers=head, content=b"".join(parts), request=r.request)
 
     def _send(self, method: str, params: dict | None, notify: bool = False):
         self.n += 1
@@ -58,6 +73,8 @@ class Client:
             if r.status_code == 401:                       # token ran out early: renew once
                 self.token = oauth_connect.access(self.ref, "tableau", force=True)["access_token"]
                 r = self._post(body)
+        except httpx.ReadTimeout:
+            raise TooSlow(f"Tableau did not answer within {int(self.seconds)} seconds") from None
         except httpx.HTTPError as e:
             raise ValueError(f"Could not reach Tableau Cloud ({type(e).__name__}). Please try again.") from None
         if r.status_code in (401, 403):
@@ -77,7 +94,8 @@ class Client:
             raise ValueError(str(msg["error"].get("message") or "Tableau could not do that.")[:300])
         return msg.get("result") or {}
 
-    def tool(self, name: str, **args):
+    def tool(self, name: str, seconds: float = 120, **args):
+        self.seconds = max(5.0, seconds)
         res = self._send("tools/call", {"name": name, "arguments": args})
         content = res.get("content") or []
         txt = "".join(c.get("text", "") for c in content if c.get("type") == "text")
@@ -181,64 +199,74 @@ class TooLarge(ValueError):
 _IDISH = re.compile(r"\b(id|ids|no|number|key|code|name|phone|e-?mail|address|url|description|comments?|notes?|zip|postal)\b", re.I)
 
 
-def _query(cl, luid: str, fields: list[dict], limit: int) -> pd.DataFrame:
+def _query(cl, luid: str, fields: list[dict], limit: int, seconds: float) -> pd.DataFrame:
     try:
-        j = cl.tool("query-datasource", datasourceLuid=luid, query={"fields": fields}, limit=limit)
-    except oauth_connect.SignInError:
+        j = cl.tool("query-datasource", seconds=seconds, datasourceLuid=luid, query={"fields": fields}, limit=limit)
+    except (oauth_connect.SignInError, TooSlow):
         raise
     except ValueError as e:
         if re.search(r"too large|exceeds the limit|reduce the (return|response)|400804", str(e), re.I):
             raise TooLarge(str(e)) from None
+        if re.search(r"timed? ?out|timeout|took too long|time limit", str(e), re.I):
+            raise TooSlow(str(e)) from None
         raise
     return tidy(pd.DataFrame((j.get("data") if isinstance(j, dict) else None) or []))
 
 
-def _stats(cl, luid: str, dims: list[dict]) -> tuple[int, dict]:
-    """(number of rows, {dimension: distinct values}) from one small summary query. (0, {}) when Tableau can't say."""
+def _stats(cl, luid: str, dims: list[dict], end: float) -> tuple[int, dict]:
+    """(number of rows, {dimension: distinct values}) from one small summary query. (0, {}) when Tableau can't say in time."""
     for pick in (dims, [d for d in dims if d["plain"]]):
         if not pick:
             continue
         ask = [{"fieldCaption": d["name"], "function": fn, "fieldAlias": f"{p}{i}"} for i, d in enumerate(pick) for p, fn in (("d", "COUNTD"), ("n", "COUNT"))]
         try:
-            row = _query(cl, luid, ask, 5).iloc[0]
+            row = _query(cl, luid, ask, 5, min(45, end - time.time())).iloc[0]
             return int(max(row[f"n{i}"] or 0 for i in range(len(pick)))), {d["name"]: int(row[f"d{i}"] or 0) for i, d in enumerate(pick)}
         except oauth_connect.SignInError:
             raise
+        except TooSlow:
+            return 0, {}
         except (ValueError, KeyError, IndexError, TypeError):
             continue
     return 0, {}
 
 
-def _levels(dims: list[dict], distinct: dict, n: int):
-    """Ever coarser choices: (dimensions to group by, date precision). The most complete date is always kept."""
+def _levels(dims: list[dict], distinct: dict, room: int) -> list[tuple[list[dict], str]]:
+    """What to group by, from a quick, certain summary to ever more detail. The most complete date is always kept.
+
+    `room` is the number of rows that fit. The first level can't exceed it even if every combination occurs; later levels bet on
+    combinations being rare, as they usually are, and are only used if the answer really fits."""
     dates = [d for d in dims if d["type"] in ("DATE", "DATETIME")]
     main = max(dates, key=lambda d: distinct.get(d["name"], 1), default=None)
-    size = lambda d: distinct.get(d["name"]) if distinct else (10 ** 6 if _IDISH.search(d["name"]) else 60)     # noqa: E731
-    others = sorted((d for d in dims if d is not main), key=lambda d: size(d) or 0)
-    seen = set()
 
-    def level(keep, unit):
-        key = (tuple(d["name"] for d in keep), unit)
-        if key not in seen:
+    def size(d):
+        return max(distinct.get(d["name"], 1), 1) if distinct else (10 ** 6 if _IDISH.search(d["name"]) else 12)
+    others = sorted((d for d in dims if d is not main and d not in dates), key=size)
+    days = size(main) if main and distinct else 1000
+    out, seen = [], set()
+    for unit, stretch in (("TRUNC_MONTH", 1), ("TRUNC_MONTH", 30), ("TRUNC_DAY", 300), ("TRUNC_DAY", 10 ** 5)):
+        rows = 1 if not main else max(1, days // 30) if unit == "TRUNC_MONTH" else days
+        keep = []
+        for d in others:
+            if size(d) > max(room // 4, 50) or rows * size(d) > room * stretch:
+                break
+            rows *= size(d)
+            keep.append(d)
+        key = (tuple(d["name"] for d in keep), unit if main else "")
+        if key not in seen and (main or keep):
             seen.add(key)
-            return [([main] if main else []) + keep, unit]
-        return None
-    out = []
-    for cap, unit in ((max(n // 2, 3000) if n else 10 ** 5, "TRUNC_DAY"), (2000, "TRUNC_DAY"), (300, "TRUNC_DAY"), (60, "TRUNC_DAY"), (60, "TRUNC_MONTH")):
-        out.append(level([d for d in others if (size(d) or 0) <= cap and (cap > 300 or d not in dates)], unit))
-    rest = [d for d in others if (size(d) or 0) <= 60 and d not in dates]
-    while rest:
-        rest = rest[:-1]
-        out.append(level(rest, "TRUNC_MONTH"))
-    return [x for x in out if x]
+            out.append((([main] if main else []) + keep, unit))
+    return out or [([], "")]
 
 
-def _datasource(cl, luid: str, limit: int) -> tuple[pd.DataFrame, str]:
+def _datasource(cl, luid: str, limit: int, patience: float | None = None) -> tuple[pd.DataFrame, str]:
     """Rows of a published data source, and a note when it had to be summarised.
 
     A source that is too big for Tableau to send, or for this server to hold, is grouped by its broader dimensions instead of
-    being cut off: totals stay right, only the finest detail (such as order numbers) is left out."""
-    meta = cl.tool("get-datasource-metadata", datasourceLuid=luid)
+    being cut off: totals stay right, only the finest detail (such as order numbers) is left out. A quick summary comes first and
+    is replaced by more detailed ones for as long as Tableau answers in time, so there is always something to show."""
+    end = time.time() + (patience or PATIENCE)
+    meta = cl.tool("get-datasource-metadata", seconds=60, datasourceLuid=luid)
     fields: dict[str, dict] = {}
     for g in (meta.get("fieldGroups") if isinstance(meta, dict) else None) or []:
         for f in g.get("fields") or []:
@@ -250,59 +278,90 @@ def _datasource(cl, luid: str, limit: int) -> tuple[pd.DataFrame, str]:
     if not fields:
         raise ValueError("no readable fields")
     every = list(fields.values())[:60]
-    peek = limit <= 1000                                    # only a look at the columns, for the Rules step
     dims, measures = [f for f in every if f["dim"]], [f for f in every if not f["dim"]]
-    n, distinct = (0, {}) if peek else _stats(cl, luid, dims)
-    err = None
-    if peek or n * len(every) <= MAX_CELLS:                 # small enough, or size unknown: ask for everything
+    if limit <= 1000:                                       # only the columns are needed, for the Rules step: no big query
+        return _peek(cl, luid, every, limit)
+    n, distinct = _stats(cl, luid, dims, end) if dims else (0, {})
+    err: Exception | None = None
+    if n and n * len(every) <= MAX_CELLS or not dims:       # small enough to take whole
         for pick in (every, [f for f in every if f["plain"]]):   # second try leaves out calculations
             if not pick:
                 continue
             try:
-                cap = limit if peek else min(limit, MAX_CELLS // len(pick) + 1)
-                df = _query(cl, luid, [{"fieldCaption": f["name"]} for f in pick], cap)
-                if peek or len(df) < cap:
+                cap = min(limit, MAX_CELLS // len(pick) + 1)
+                df = _query(cl, luid, [{"fieldCaption": f["name"]} for f in pick], cap, min(90, end - time.time()))
+                if len(df) < cap:
                     return df, ""
-                break                                       # more rows than fit: summarise rather than cut off
+                break
             except oauth_connect.SignInError:
                 raise
-            except TooLarge as e:
+            except (TooLarge, TooSlow) as e:
                 err = e
                 break
             except ValueError as e:
                 err = e
-        else:
-            raise err
-    if not measures and not dims:
-        raise err or ValueError("no readable fields")
-    count_of = max((d for d in dims), key=lambda d: distinct.get(d["name"], 0), default=None)
+    count_of = max(dims, key=lambda d: distinct.get(d["name"], 0), default=None)
     extra = [{"fieldCaption": count_of["name"], "function": "COUNT", "fieldAlias": "Records"}] if count_of and "Records" not in fields else []
-    for keep, unit in _levels(dims, distinct, n):
-        for meas in (measures, [m for m in measures if m["plain"]]):
+    best: tuple | None = None
+    use = measures
+    todo = _levels(dims, distinct, max(200, MAX_CELLS // max(len(every), 1)))
+    while todo:
+        keep, unit = todo.pop(0)
+        left = end - time.time()
+        if left < 8 or (best and left < 2 * best[3]):       # not enough time for a slower query than the last one
+            break
+        for meas in ([use] if best else [measures, [m for m in measures if m["plain"]]]):
             ask = [{"fieldCaption": d["name"], "function": unit, "fieldAlias": d["name"]} if d["type"] in ("DATE", "DATETIME") else {"fieldCaption": d["name"]}
                    for d in keep] + [{"fieldCaption": m["name"]} for m in meas] + extra
             if not ask:
                 continue
-            cap = min(limit, (500 if peek else MAX_CELLS // len(ask) + 1))
+            cap, t0 = min(limit, MAX_CELLS // len(ask) + 1), time.time()
             try:
-                df = _query(cl, luid, ask, cap)
+                df = _query(cl, luid, ask, cap, min(75, end - time.time()))
             except oauth_connect.SignInError:
                 raise
-            except TooLarge as e:
+            except (TooLarge, TooSlow) as e:
                 err = e
                 break
             except ValueError as e:
                 err = e
                 continue
-            if len(df) >= cap and not peek:
-                break                                       # still too many rows: go one level coarser
-            left = [d["name"] for d in dims if d not in keep]
-            size = f"{n:,} rows are" if n else "it is"
-            note = (f"loaded as a summary because {size} too many to load in full: {len(df):,} rows"
-                    + (f" by {'month' if unit == 'TRUNC_MONTH' else 'day'}" if any(d["type"] in ("DATE", "DATETIME") for d in keep) else "") + (f", without {', '.join(left[:6])}{' and others' if len(left) > 6 else ''}" if left else "")
-                    + ". Totals are exact; averages are approximate.")
-            return df, note
-    raise err or ValueError("this data source is too large to summarise")
+            if len(df) < cap:
+                best, use = (df, keep, unit, time.time() - t0), meas
+            else:
+                err = TooLarge("too many combinations")
+            break
+        if best and err and isinstance(err, (TooLarge, TooSlow)) and best[1] is not keep:
+            break                                           # more detail doesn't fit: keep the last one that did
+        if not best:                                        # even that was too much: fall back to fewer groups, down to months alone
+            todo = [(keep[:(len(keep) + 1) // 2], "TRUNC_MONTH")] if len(keep) > 1 else []
+    if not best:
+        if isinstance(err, TooSlow):
+            raise ValueError("Tableau took too long to answer. Its own data connection is probably slow: an extract makes it much faster.")
+        raise err or ValueError("this data source is too large to summarise")
+    df, keep, unit, _ = best
+    gone = [d["name"] for d in dims if d not in keep]
+    size = f"{n:,} rows are" if n else "it is"
+    note = (f"loaded as a summary because {size} too many to load in full: {len(df):,} rows"
+            + (f" by {'month' if unit == 'TRUNC_MONTH' else 'day'}" if any(d["type"] in ("DATE", "DATETIME") for d in keep) else "")
+            + (f", without {', '.join(gone[:6])}{' and others' if len(gone) > 6 else ''}" if gone else "") + ". Totals are exact; averages are approximate.")
+    return df, note
+
+
+def _peek(cl, luid: str, every: list[dict], limit: int) -> tuple[pd.DataFrame, str]:
+    """A few real rows if Tableau answers quickly, otherwise typical values, so the Rules step always knows the columns."""
+    for pick in (every, [f for f in every if f["plain"]]):
+        try:
+            return _query(cl, luid, [{"fieldCaption": f["name"]} for f in pick], limit, 20), ""
+        except oauth_connect.SignInError:
+            raise
+        except (TooLarge, TooSlow):
+            break
+        except ValueError:
+            continue
+    fake = {"DATE": pd.date_range("2025-01-01", periods=60), "DATETIME": pd.date_range("2025-01-01", periods=60)}
+    return pd.DataFrame({f["name"]: fake.get(f["type"]) if f["type"] in fake else [f"Value {i % 5}" for i in range(60)] if f["dim"]
+                         else [float(i) + 0.5 for i in range(60)] for f in every}), ""
 
 
 def _view(cl: Client, vid: str, limit: int) -> pd.DataFrame:
@@ -330,7 +389,7 @@ def load(c: dict, objects: list, limit: int | None = None) -> tuple[list, list]:
             name, ref = (o, {}) if isinstance(o, str) else (o["name"], o.get("ref") or {})
             try:
                 if ref.get("datasource_id"):
-                    df, note = _datasource(cl, ref["datasource_id"], limit)
+                    df, note = _datasource(cl, ref["datasource_id"], limit, max(60.0, min(PATIENCE, 2 * PATIENCE / len(objects))))
                     group, kind = "Published data sources", "datasource"
                     if note:
                         warns.append(f"'{name}' {note}")

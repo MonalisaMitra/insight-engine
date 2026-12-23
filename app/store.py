@@ -39,7 +39,7 @@ connections = Table(
     Column("id", String(40), primary_key=True), Column("name", String(200)), Column("type", String(40)),
     Column("kind", String(10), default="single"), Column("config_enc", Text), Column("objects", Text),
     Column("rules", Text), Column("members", Text), Column("use_for_chat", Boolean, default=True),
-    Column("created_by", String(200)), Column("created_at", Float), Column("updated_at", Float),
+    Column("created_by", String(200)), Column("created_at", Float), Column("updated_at", Float), Column("space", String(80), index=True),
 )
 blobs = Table(
     "ie_blobs", md,
@@ -50,7 +50,7 @@ library = Table(
     "ie_library", md,
     Column("id", String(40), primary_key=True), Column("title", String(300)), Column("question", Text),
     Column("table_name", String(300)), Column("scope", Text), Column("result", Text),
-    Column("created_by", String(200)), Column("created_at", Float),
+    Column("created_by", String(200)), Column("created_at", Float), Column("space", String(80), index=True),
 )
 schedules = Table(
     "ie_schedules", md,
@@ -60,6 +60,7 @@ schedules = Table(
     Column("tz", String(60)), Column("recipients", Text), Column("active", Boolean, default=True),
     Column("created_by", String(200)), Column("created_at", Float), Column("next_run", Float),
     Column("last_run", Float), Column("last_status", Text), Column("last_result", Text),
+    Column("space", String(80), index=True), Column("owner", String(80)),
 )
 shares = Table(
     "ie_shares", md,
@@ -74,7 +75,33 @@ ratings = Table(
 md.create_all(engine)
 
 
+def _upgrade():
+    """Databases made before private spaces existed get the new columns; what they hold belongs to the admin's workspace."""
+    from sqlalchemy import inspect, text
+    insp = inspect(engine)
+    for t in (connections, library, schedules):
+        have = {c["name"] for c in insp.get_columns(t.name)}
+        for col in ("space", "owner"):
+            if col in t.c and col not in have:
+                with engine.begin() as cx:
+                    cx.execute(text(f"ALTER TABLE {t.name} ADD COLUMN {col} VARCHAR(80)"))
+        with engine.begin() as cx:
+            if t is connections:
+                cx.execute(update(t).where(t.c.space.is_(None), t.c.created_by == "system").values(space="*"))
+            cx.execute(update(t).where(t.c.space.is_(None)).values(space="org"))
+
+
+_upgrade()
+
+
 # ------------------------------------------------------------------ crypto
+def app_secret() -> bytes:
+    """Key for signing browser cookies; derived from the same secret that encrypts saved credentials."""
+    _fernet()                                 # creates the secret file on first use
+    secret = os.environ.get("IE_SECRET_KEY") or open(os.path.join(DATA_DIR, "secret.key")).read().strip()
+    return hashlib.sha256(b"sign:" + secret.encode()).digest()
+
+
 def _fernet() -> Fernet:
     secret = os.environ.get("IE_SECRET_KEY")
     if not secret:
@@ -138,11 +165,12 @@ def save_connection(d: dict) -> dict:
            "config_enc": encrypt(d.get("config") or {}), "objects": _j(d.get("objects") or []),
            "rules": _j(d.get("rules") or {}), "members": _j(d.get("members") or []),
            "use_for_chat": bool(d.get("use_for_chat", True)), "created_by": d.get("created_by") or "anonymous",
-           "created_at": d.get("created_at") or now, "updated_at": now}
+           "created_at": d.get("created_at") or now, "updated_at": now, "space": d.get("space")}
     with engine.begin() as cx:
         if cx.execute(select(connections.c.id).where(connections.c.id == cid)).first():
             row.pop("created_at")
             row.pop("created_by")
+            row.pop("space")                      # an edit never moves a connection
             cx.execute(update(connections).where(connections.c.id == cid).values(**row))
         else:
             cx.execute(insert(connections).values(**row))
@@ -155,9 +183,13 @@ def get_connection(cid: str, with_config=False) -> dict | None:
     return conn_row_to_dict(r, with_config) if r else None
 
 
-def list_connections(with_config=False) -> list[dict]:
+def list_connections(with_config=False, spaces: list[str] | None = None) -> list[dict]:
+    """Every saved connection, or those of the given spaces. Requests must go through spaces.connections()."""
+    q = select(connections).order_by(connections.c.created_at.desc())
+    if spaces is not None:
+        q = q.where(connections.c.space.in_(spaces))
     with engine.connect() as cx:
-        rows = cx.execute(select(connections).order_by(connections.c.created_at.desc())).fetchall()
+        rows = cx.execute(q).fetchall()
     return [conn_row_to_dict(r, with_config) for r in rows]
 
 
@@ -225,13 +257,13 @@ def _update(table, rid, **vals):
         cx.execute(update(table).where(table.c.id == rid).values(**vals))
 
 
-def add_library(title, question, table_name, scope, result, user):
+def add_library(title, question, table_name, scope, result, user, space=None):
     return _insert(library, title=title, question=question, table_name=table_name, scope=_j(scope),
-                   result=_j(result), created_by=user)
+                   result=_j(result), created_by=user, space=space)
 
 
-def list_library():
-    return [{**r, "scope": _uj(r["scope"], []), "result": None} for r in _rows(library)]
+def list_library(space):
+    return [{**r, "scope": _uj(r["scope"], []), "result": None} for r in _rows(library, where=library.c.space == space)]
 
 
 def get_library(rid):
@@ -253,9 +285,10 @@ def add_schedule(**s):
     return _insert(schedules, **s)
 
 
-def list_schedules():
+def list_schedules(space=None):
+    """All schedules (for the scheduler), or one space's."""
     out = []
-    for r in _rows(schedules):
+    for r in _rows(schedules, where=None if space is None else schedules.c.space == space):
         out.append({**r, "scope": _uj(r["scope"], []), "recipients": _uj(r["recipients"], []),
                     "last_result": None, "has_result": bool(r["last_result"])})
     return out

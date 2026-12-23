@@ -173,6 +173,8 @@ def test_salesforce_address_never_leaves_salesforce(bad):
 def test_salesforce_setup_once_then_sign_in(web, monkeypatch):
     from tests.fake_salesforce import FakeSF, install
     calls = install(monkeypatch)
+    with store.engine.begin() as cx:
+        cx.execute(O.apps.delete())
     s0 = web.get("/api/oauth/salesforce").json()
     assert not s0["ready"] and s0["callback_url"] == f"{BASE}/oauth/callback" and s0["can_setup"]
     assert web.post("/api/oauth/salesforce/start", json={"domain": "login"}).status_code == 400

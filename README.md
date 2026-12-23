@@ -205,6 +205,25 @@ Mirrors Tableau's *Connect to Data* list. Wizard tabs: **Databases · File Uploa
 | Cloud storage | Amazon S3, Azure Data Lake Gen2, Box, Dropbox, Google Drive, OneDrive & SharePoint Online, SharePoint Lists |
 | Apps & APIs | Tableau, Tableau Semantics, Salesforce, Salesforce Data Cloud, Looker, dbt Semantic Layer, Marketing Cloud Intelligence, Google Analytics 4, Esri, OData, REST API, Palantir Foundry |
 
+## Private spaces, workspaces and unified sources
+
+**Private by default.** Connections, saved answers, schedules, chat memory and agent runs belong to one person. While accounts are
+off, a person is a browser profile (a server-signed, http-only cookie plus the e-mail under *Your profile*), so typing somebody
+else's e-mail elsewhere shows nothing of theirs. The same person on a second device needs a workspace invite or an account.
+Keep `IE_SECRET_KEY` stable: changing it gives every browser a new, empty profile.
+
+**Workspaces** (avatar → Workspaces). Everyone the owner adds, by one-time invite link or from the accounts list, shares the
+workspace's connections, saved answers and schedules. Editors can change them; viewers can ask and analyse. When an admin has set up
+accounts, their team workspace works as before, with roles and data access. Rules live in `app/spaces.py`; code outside a request
+sees nothing unless it says on whose behalf it runs (`spaces.acting_as`).
+
+**Unified sources** (Connections → Add connection → Unified source). Join loaded tables from any connections, with suggested
+matches and a preview. The result is an ordinary table for chat, metrics, predictions and the agent, and is rebuilt when a member
+reloads. "Keep totals right" counts an amount once when a row matches several others (`app/unified.py`). Limit: `IE_UNIFIED_MAX_CELLS`.
+
+**Memory.** A space is loaded when somebody opens it. When memory runs short, spaces idle for ten minutes are unloaded and reload on
+their owner's return; a load that would not fit is refused with a message instead of crashing the app. `IE_MEMORY_MB` overrides the limit.
+
 ## Signing in to Tableau and Salesforce
 
 **Tableau Cloud:** choose Tableau, then *Sign in with Tableau*. Nothing to set up: the app signs in through Tableau's hosted MCP

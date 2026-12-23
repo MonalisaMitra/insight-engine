@@ -1080,3 +1080,38 @@ body:not(.can-edit) .app { grid-template-columns: var(--rail) minmax(0, 1fr); }
 .oauth-card h1 { margin: 0 0 8px; font-size: 24px; font-family: var(--f-display); }
 .setup .field input, .signin .field input { width: 100%; }
 #wizForm { scroll-margin-top: 16px; }
+
+/* ---------------- workspaces and unified sources */
+.ws-now { display: block; color: var(--text-2); font-size: 12px; font-weight: 400; }
+.ws-list { display: flex; flex-direction: column; border: 1px solid var(--border); border-radius: var(--r-m); overflow: hidden; margin-bottom: 18px; }
+.ws-row { display: flex; align-items: center; gap: 10px; padding: 11px 14px; border-bottom: 1px solid var(--border); }
+.ws-row:last-child { border-bottom: none; }
+.ws-row.on { background: var(--accent-soft); }
+.ws-row > div { flex: 1; min-width: 0; }
+.ws-row b { display: block; overflow-wrap: anywhere; }
+.ws-row small { color: var(--text-2); font-size: 12.5px; }
+.ws-row select { padding: 6px 8px; }
+.ws-here { font-size: 12.5px; color: var(--accent); font-weight: 600; }
+.ws-add { margin-bottom: 14px; }
+.ws-add .row { display: flex; gap: 8px; margin-bottom: 8px; flex-wrap: wrap; }
+.ws-add .row > * { flex: 1 1 140px; }
+.ws-add .row > .btn { flex: none; }
+.btn.danger { color: var(--bad); margin-right: auto; }
+.modal.wide { width: min(1040px, calc(100vw - 32px)); max-width: none; max-height: calc(100dvh - 40px); overflow-y: auto; }
+.u-sugg { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
+.u-sugg small { margin-left: 8px; color: var(--text-2); }
+.u-rows { display: flex; flex-direction: column; gap: 8px; margin-bottom: 10px; }
+.u-row { display: grid; grid-template-columns: 1.2fr 1fr 1.25fr 1.2fr 1fr 32px; gap: 8px; align-items: center; }
+.u-row select { min-width: 0; width: 100%; padding: 8px 10px; border: 1px solid var(--border-strong); border-radius: var(--r-s); }
+.u-row .u-how { background: var(--accent-soft); }
+.u-opt { margin-top: 10px; display: flex; gap: 8px; align-items: flex-start; }
+.u-prev { margin: 16px 0; min-height: 40px; }
+.u-sum { display: flex; flex-wrap: wrap; gap: 4px 16px; font-size: 13.5px; margin-bottom: 6px; }
+.u-sum span { color: var(--text-2); }
+.u-sum .low { color: var(--bad); }
+.u-table { overflow: auto; max-height: 260px; border: 1px solid var(--border); border-radius: var(--r-s); margin-top: 10px; }
+.u-table table { border-collapse: collapse; font-size: 13px; }
+.u-table th, .u-table td { padding: 6px 10px; border-bottom: 1px solid var(--border); white-space: nowrap; text-align: left; }
+.u-table th { background: var(--surface-2); position: sticky; top: 0; font-weight: 600; }
+@media (max-width: 760px) { .u-row { grid-template-columns: 1fr 1fr; padding-bottom: 12px; border-bottom: 1px solid var(--border); } .u-row .u-how { grid-column: 1 / -1; } }
+.modal.wide > .field { margin-bottom: 14px; }

@@ -26,7 +26,7 @@ from urllib.parse import urlencode, urlparse
 import httpx
 from sqlalchemy import Column, Float, String, Table, Text, delete, insert, select, update
 
-from . import auth, store
+from . import auth, spaces, store
 
 SIGN_IN_TABLEAU = "Sign in with Tableau Cloud"
 SIGN_IN_SALESFORCE = "Sign in with Salesforce"
@@ -58,8 +58,7 @@ class SignInError(ValueError):
 
 
 def _owner() -> str:
-    u = auth.current()
-    return u["id"] if u else ""
+    return spaces.person() or ""
 
 
 # ------------------------------------------------------------------ stored sign-ins
@@ -88,7 +87,7 @@ def check_ref(ref: str):
     t = _load(ref)
     if not t:
         raise SignInError("That sign-in has expired. Please sign in again.")
-    if auth.enabled() and t["owner"] != _owner():
+    if t["owner"] != _owner():
         raise SignInError("That sign-in belongs to someone else. Please sign in yourself.")
 
 
@@ -142,24 +141,35 @@ def sf_host(domain: str | None) -> str:
 def sf_app(host: str) -> dict | None:
     """The External Client App to sign in with: one saved for this exact address, else the server's own, else the shared one."""
     with store.engine.connect() as cx:
-        rows = {r.id: r.data_enc for r in cx.execute(select(apps)).fetchall()}
-    if host in rows:
-        return store.decrypt(rows[host]) or None
+        got = cx.execute(select(apps)).fetchall()
+    rows, when = {r.id: r.data_enc for r in got}, {r.id: r.updated_at for r in got}
+    own = store.decrypt(rows.get(f"{spaces.current()}|{host}"))
+    if own:
+        return {**own, "own": True}
     if os.environ.get("SF_OAUTH_CLIENT_ID"):
         return {"client_id": os.environ["SF_OAUTH_CLIENT_ID"].strip(), "client_secret": (os.environ.get("SF_OAUTH_CLIENT_SECRET") or "").strip()}
-    if "login.salesforce.com" in rows and host != "test.salesforce.com":
-        return store.decrypt(rows["login.salesforce.com"]) or None
+    # an app somebody already set up for this address: colleagues in the same org just sign in (nobody sees its secret)
+    for k, _ in sorted(((k, at) for k, at in when.items() if k.endswith(f"|{host}")), key=lambda x: x[1] or 0):
+        found = store.decrypt(rows[k])
+        if found:
+            return {**found, "own": False}
     return None
 
 
+def may_set_up() -> bool:
+    """In the admin's workspace only admins; in a private space or a workspace, anyone who may add connections there."""
+    return auth.can("admin" if spaces.current() == spaces.ORG else "editor")
+
+
 def save_sf_app(host: str, client_id: str, client_secret: str):
-    if not auth.can("admin"):
+    if not may_set_up():
         raise SignInError("Only an admin can set up Salesforce sign-in. Ask your admin to do this once.")
     if not client_id.strip():
         raise SignInError("Paste the Consumer Key from your Salesforce app.")
-    row = {"id": host, "data_enc": store.encrypt({"client_id": client_id.strip(), "client_secret": client_secret.strip()}), "updated_at": time.time()}
+    key = f"{spaces.current()}|{host}"             # each space keeps its own, so nobody can change somebody else's
+    row = {"id": key, "data_enc": store.encrypt({"client_id": client_id.strip(), "client_secret": client_secret.strip()}), "updated_at": time.time()}
     with store.engine.begin() as cx:
-        cx.execute(delete(apps).where(apps.c.id == host))
+        cx.execute(delete(apps).where(apps.c.id == key))
         cx.execute(insert(apps).values(**row))
 
 

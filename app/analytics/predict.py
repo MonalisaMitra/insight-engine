@@ -84,7 +84,7 @@ def cached(key: tuple, fn, timeout: float | None = None):
 
 
 def tkey(table) -> tuple:
-    return (table.name, len(table.df), table.df.shape[1], id(table.df))
+    return (table.name, len(table.df), table.df.shape[1], getattr(table, "uid", None) or id(table.df))
 
 
 def cached_call(name: str, table, fn, timeout: float | None = None, **args):
@@ -324,6 +324,8 @@ def _whatif_model(table, target: str):
         r2 = float(m.fit(Xa, ya).score(Xb, yb))      # held-out R²
         m.fit(X, df[target])
     val = (m, X, num, r2, len(table.df) / len(df))
+    while len(_WHATIF_MODELS) >= 24:                   # trained models are large; keep the recent ones
+        _WHATIF_MODELS.pop(next(iter(_WHATIF_MODELS)), None)
     _WHATIF_MODELS[key] = val
     return val
 

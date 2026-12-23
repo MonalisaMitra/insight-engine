@@ -298,19 +298,21 @@ def _summary_of(result: dict) -> str:
 
 
 # ------------------------------------------------------------------ job runner
-def start(catalog, run_question, question: str = "", model: str | None = None) -> str:
+def start(catalog, run_question, question: str = "", model: str | None = None, owner: tuple | None = None) -> str:
     jid = uuid.uuid4().hex[:10]
     with _LOCK:
         for k in [k for k, j in JOBS.items() if time.time() - j["started"] > 3600]:
             JOBS.pop(k, None)
         JOBS[jid] = {"id": jid, "status": "running", "question": question, "steps": [], "result": None, "error": None,
-                     "started": time.time(), "ai": llm.enabled() and not llm.blocked()}
+                     "started": time.time(), "owner": owner, "ai": llm.enabled() and not llm.blocked()}
     threading.Thread(target=_run, args=(jid, catalog, run_question, question, model), daemon=True).start()
     return jid
 
 
-def get(jid: str) -> dict | None:
-    return JOBS.get(jid)
+def get(jid: str, owner: tuple | None = None) -> dict | None:
+    """A run can only be read by the person who started it, in the space where they started it."""
+    j = JOBS.get(jid)
+    return j if j and j.get("owner") == owner else None
 
 
 def _step(job: dict, name: str, args: dict, state: str = "running", summary: str = "") -> dict:

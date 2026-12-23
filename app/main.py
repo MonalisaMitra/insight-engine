@@ -4,6 +4,7 @@ Run:  uvicorn app.main:app --reload     then open http://localhost:8000
 """
 from __future__ import annotations
 
+import contextvars
 import io
 import logging
 import json
@@ -19,7 +20,7 @@ from fastapi.responses import HTMLResponse, FileResponse, JSONResponse, Streamin
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import i18n, agent, auth, connmgr, llm, oauth_connect, scheduler, sources, store
+from . import i18n, agent, auth, connmgr, llm, oauth_connect, scheduler, sources, spaces, store, unified
 from .analytics import predict, pulse
 from .analytics.common import Result, apply_filters, chart_caption, period_label, polarity_of
 from .analytics.engine import run
@@ -107,8 +108,9 @@ def startup():
 def warm_up():
     """Pre-compute the heavy models once the data has loaded, so the agent and Predict page answer in seconds."""
     for _ in range(120):
-        sc = connmgr.scoped()
-        if sc.tables and not any(s.get("state") in ("loading", "queued") for s in connmgr.STATUS.values()):
+        with spaces.acting_as(None, spaces.SHARED):
+            sc = connmgr.scoped()
+        if sc.tables:
             break
         time.sleep(5)
     else:
@@ -142,7 +144,7 @@ def _asset_version() -> str:
 
 def _versioned(name: str) -> HTMLResponse:
     html = open(os.path.join(STATIC, name), encoding="utf-8").read()
-    for a in ("style.css", "render.js", "app.js", "connect.js", "agent.js", "predict.js", "admin.js", "motion.js"):
+    for a in ("style.css", "render.js", "app.js", "connect.js", "spaces.js", "agent.js", "predict.js", "admin.js", "motion.js"):
         html = html.replace(f"/static/{a}\"", f"/static/{a}?v={_asset_version()}\"")
     return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
 
@@ -153,6 +155,12 @@ EDITOR_WRITES = ("/api/connections", "/api/wizard/", "/api/oauth/", "/api/schedu
 CONN_PATH = re.compile(r"^/api/connections/([^/]+)")
 
 
+def _who(request) -> str:
+    """The e-mail (or name) typed under Your profile. It only tells apart the people who share one browser."""
+    from urllib.parse import unquote
+    return unquote(request.cookies.get(spaces.WHO_COOKIE) or "")[:320]
+
+
 def _deny(status: int, msg: str, **extra) -> JSONResponse:
     return JSONResponse({"detail": msg, **extra}, status_code=status)
 
@@ -160,10 +168,23 @@ def _deny(status: int, msg: str, **extra) -> JSONResponse:
 @app.middleware("http")
 async def access_gate(request, call_next):
     """Who is signed in, and may they do this? Open mode (no accounts yet) lets everything through."""
+    if request.url.path.startswith("/static/"):
+        return await call_next(request)
     user = auth.user_from_token(request.cookies.get(auth.COOKIE)) if auth.enabled() else None
     token = auth.CURRENT.set(user)
+    fresh = None
     try:
         path, method = request.url.path, request.method
+        # who is this, and in which space are they working?
+        if auth.enabled():
+            spaces.PERSON.set(None)
+        else:
+            browser = request.cookies.get(spaces.PROFILE_COOKIE)
+            if not spaces.browser_ok(browser):
+                browser = fresh = spaces.new_browser()
+            spaces.PERSON.set(spaces.profile_id(browser, _who(request)))
+            spaces.LABEL.set((request.headers.get("x-user") or _who(request) or "Someone").strip()[:200])
+        spaces.SPACE.set(spaces.choose(request.cookies.get(spaces.SPACE_COOKIE)))
         if path.startswith("/api/") and auth.enabled() and not path.startswith(PUBLIC_API):
             public_share = method == "GET" and path.startswith("/api/share/") and auth.get_settings()["public_links"] != "off"
             if not user and not public_share:
@@ -171,13 +192,19 @@ async def access_gate(request, call_next):
             if user:
                 if path.startswith("/api/admin/") and user["role"] != "admin":
                     return _deny(403, "Only admins can do this.")
-                if method != "GET" and path.startswith(EDITOR_WRITES) and not auth.can("editor"):
-                    return _deny(403, "Your role can view and analyse data but not change connections or schedules. Ask an admin for Editor access.")
-                m = CONN_PATH.match(path)
-                allowed = auth.allowed_connections()
-                if m and m.group(1) != "multi" and allowed is not None and m.group(1) not in allowed:
-                    return _deny(403, "You don't have access to this connection.")
-        return await call_next(request)
+        if path.startswith("/api/") and spaces.current():
+            if method != "GET" and path.startswith(EDITOR_WRITES) and not auth.can("editor"):
+                return _deny(403, "Your role can view and analyse data but not change connections or schedules. Ask an admin for Editor access.")
+            m = CONN_PATH.match(path)
+            if m and m.group(1) not in ("multi", "unified") and not spaces.connection(m.group(1)):
+                return _deny(403, "You don't have access to this connection.")
+            if not path.startswith(PUBLIC_API):
+                connmgr.touch(spaces.SHARED)
+                connmgr.touch(spaces.current())
+        resp = await call_next(request)
+        if fresh:
+            resp.set_cookie(spaces.PROFILE_COOKIE, fresh, max_age=400 * 86400, httponly=True, samesite="lax", secure=_base(request).startswith("https://"))
+        return resp
     finally:
         auth.CURRENT.reset(token)
 
@@ -250,12 +277,13 @@ def oauth_client_document(request: Request):
 @app.get("/api/oauth/salesforce")
 def oauth_salesforce_status(request: Request, domain: str = "login"):
     """Is 'Sign in with Salesforce' ready for this address, and what does the one-time setup need?"""
-    out = {"callback_url": f"{_base(request)}/oauth/callback", "can_setup": auth.can("admin")}
+    out = {"callback_url": f"{_base(request)}/oauth/callback", "can_setup": oauth_connect.may_set_up()}
     try:
         host = oauth_connect.sf_host(domain)
     except ValueError as e:
         return {**out, "ready": False, "error": str(e)}
-    return {**out, "ready": oauth_connect.sf_app(host) is not None, "host": host}
+    app_ = oauth_connect.sf_app(host)
+    return {**out, "ready": app_ is not None, "own": bool(app_ and app_.get("own")), "host": host}
 
 
 class SfAppReq(BaseModel):
@@ -311,6 +339,221 @@ def oauth_callback(request: Request):
     return resp
 
 
+# ================================================================== private spaces and shared workspaces
+def _space_json() -> dict:
+    sp = spaces.current()
+    if sp and sp.startswith("w_"):
+        w = spaces.need(sp)
+        return {"id": sp, "kind": "workspace", "name": w["name"], "role": w["role"]}
+    return {"id": "org", "kind": "org", "name": "Team workspace"} if sp == spaces.ORG else {"id": "personal", "kind": "personal", "name": "My private space"}
+
+
+def _ws_call(fn, *a, **k):
+    try:
+        return fn(*a, **k)
+    except PermissionError as e:
+        raise HTTPException(403, str(e)) from e
+    except KeyError as e:
+        raise HTTPException(404, str(e).strip("'\"")) from e
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+
+
+def _in_space(payload: dict, space: str, request: Request) -> JSONResponse:
+    resp = JSONResponse(clean(payload))
+    resp.set_cookie(spaces.SPACE_COOKIE, space, max_age=400 * 86400, httponly=True, samesite="lax", secure=_base(request).startswith("https://"))
+    return resp
+
+
+@app.get("/api/workspaces")
+def workspace_list():
+    return {"current": _space_json(), "accounts": auth.enabled(), "items": spaces.mine()}
+
+
+class WorkspaceReq(BaseModel):
+    name: str
+    bring: bool = False          # move what is in my private space into the new workspace
+
+
+@app.post("/api/workspaces")
+def workspace_create(r: WorkspaceReq, request: Request):
+    w = _ws_call(spaces.create, r.name)
+    if r.bring:
+        me = spaces.person()
+        for c in store.list_connections(spaces=[me]):
+            connmgr.unload(c["id"])                  # loaded again as part of the workspace
+        spaces.move(me, w["id"])
+    auth.log_event("workspace.created", w["name"])
+    return _in_space({"workspace": {"id": w["id"], "name": w["name"]}}, w["id"], request)
+
+
+class SwitchReq(BaseModel):
+    id: str
+
+
+@app.post("/api/workspaces/switch")
+def workspace_switch(r: SwitchReq, request: Request):
+    if r.id.startswith("w_"):
+        _ws_call(spaces.need, r.id)
+    elif r.id not in ("personal", "org"):
+        raise HTTPException(404, "Unknown space")
+    return _in_space({"ok": True}, r.id, request)
+
+
+@app.get("/api/workspaces/invite/{token}")
+def workspace_invite_info(token: str):
+    return {k: v for k, v in _ws_call(spaces.look_up, token).items() if k != "workspace"}
+
+
+class JoinReq(BaseModel):
+    token: str
+
+
+@app.post("/api/workspaces/join")
+def workspace_join(r: JoinReq, request: Request):
+    w = _ws_call(spaces.join, r.token)
+    auth.log_event("workspace.joined", w["name"])
+    return _in_space({"name": w["name"]}, w["workspace"], request)
+
+
+@app.get("/api/workspaces/{ws}")
+def workspace_get(ws: str):
+    w = _ws_call(spaces.need, ws)
+    return {"id": ws, "name": w["name"], "role": w["role"], "people": spaces.people(ws)}
+
+
+class MemberReq(BaseModel):
+    role: str = "editor"
+    user_id: str | None = None
+
+
+@app.post("/api/workspaces/{ws}/invite")
+def workspace_invite(ws: str, r: MemberReq, request: Request):
+    return {"url": f"{_base(request)}/?join={_ws_call(spaces.invite, ws, r.role)}", "days": spaces.INVITE_DAYS}
+
+
+@app.post("/api/workspaces/{ws}/members")
+def workspace_add(ws: str, r: MemberReq):
+    _ws_call(spaces.add_user, ws, r.user_id or "", r.role)
+    return workspace_get(ws)
+
+
+@app.patch("/api/workspaces/{ws}/members/{key}")
+def workspace_role(ws: str, key: str, r: MemberReq):
+    _ws_call(spaces.set_role, ws, key, r.role)
+    return workspace_get(ws)
+
+
+@app.delete("/api/workspaces/{ws}/members/{key}")
+def workspace_remove(ws: str, key: str):
+    _ws_call(spaces.need, ws)
+    _ws_call(spaces.remove, ws, key)
+    return {"ok": True}
+
+
+@app.delete("/api/workspaces/{ws}")
+def workspace_delete(ws: str):
+    _ws_call(spaces.need, ws, owner=True)
+    for c in sorted(store.list_connections(spaces=[ws]), key=lambda c: c["kind"] == "single"):
+        if store.get_connection(c["id"]):
+            _delete_connection(c["id"])
+    spaces.erase(ws)
+    return {"ok": True}
+
+
+class ProfileReq(BaseModel):
+    email: str = ""
+
+
+@app.post("/api/profile")
+def profile_change(r: ProfileReq, request: Request):
+    """Correcting the e-mail under Your profile keeps everything: it moves to the new profile of the same browser."""
+    browser = request.cookies.get(spaces.PROFILE_COOKIE)
+    if not auth.enabled() and spaces.browser_ok(browser):
+        spaces.move(spaces.person(), spaces.profile_id(browser, r.email), spaces.profile_id(browser, r.email))
+        for c in store.list_connections(spaces=[spaces.profile_id(browser, r.email)]):
+            if c["id"] in catalog.sources:
+                connmgr.unload(c["id"])
+    return {"ok": True}
+
+
+# ================================================================== unified sources (tables joined into one)
+class UnifiedReq(BaseModel):
+    id: str | None = None
+    name: str = "Unified source"
+    joins: list[dict] = []
+    safe: bool = True
+    use_for_chat: bool = True
+    only: bool = False           # answer from the unified source alone: switch its member tables off for chat
+
+
+def _my_finder():
+    return connmgr.finder({c["id"] for c in spaces.connections()})
+
+
+@app.get("/api/unified/tables")
+def unified_tables():
+    """Every loaded table of this space, with the columns that can be matched."""
+    out, waiting = [], []
+    for c in spaces.connections():
+        src = catalog.sources.get(c["id"])
+        if c["kind"] == "unified":
+            continue
+        if not src:
+            if connmgr.STATUS.get(c["id"], {}).get("state") != "error":
+                waiting.append(c["name"])
+            continue
+        for n in src.tables:
+            t = catalog.table(c["id"], n)
+            out.append({"c": c["id"], "t": t.origin, "name": t.name, "connection": c["name"], "type": c["type"], "rows": len(t.df),
+                        "columns": [{"name": k, "role": i["role"]} for k, i in t.profile["columns"].items()]})
+    return clean({"tables": out, "loading": waiting})
+
+
+@app.get("/api/unified/suggest")
+def unified_suggest():
+    pairs = [((c["id"], t.origin), t) for c in spaces.connections() if c["kind"] == "single" and c["id"] in catalog.sources
+             for t in (catalog.table(c["id"], n) for n in catalog.sources[c["id"]].tables) if t]
+    return clean({"joins": unified.suggest(pairs)})
+
+
+@app.post("/api/unified/preview")
+def unified_preview(r: UnifiedReq):
+    try:
+        res = unified.build(r.joins, _my_finder(), r.safe)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    df = res["df"]
+    head = df.head(8).astype(object).where(df.head(8).notna(), None)
+    return clean({"rows": len(df), "columns": list(df.columns), "steps": res["steps"], "notes": res["notes"],
+                  "sample": [[v.strftime("%Y-%m-%d") if hasattr(v, "strftime") else v for v in row] for row in head.values.tolist()]})
+
+
+@app.post("/api/connections/unified")
+def save_unified(r: UnifiedReq, x_user: str | None = Header(default=None)):
+    mine = {c["id"]: c for c in spaces.connections()}
+    if r.id and mine.get(r.id, {}).get("kind") != "unified":
+        raise HTTPException(404, "Unknown unified source")
+    try:
+        joins = unified.check(r.joins)
+        used = list(dict.fromkeys(c for c, _ in unified.tables_of(joins)))
+        if any(c not in mine or mine[c]["kind"] == "unified" for c in used):
+            raise ValueError("Choose tables from connections in this space.")
+        unified.build(joins, _my_finder(), r.safe)       # nothing is saved unless it really joins
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    rules = {**(mine[r.id]["rules"] if r.id else {}), "joins": joins, "safe": r.safe}
+    c = store.save_connection({"id": r.id, "name": " ".join(r.name.split())[:200] or "Unified source", "type": "unified", "kind": "unified", "members": used,
+                               "objects": [], "rules": rules, "use_for_chat": r.use_for_chat, "created_by": user_of(x_user), "space": spaces.current()})
+    auth.grant_connection(c["id"])
+    st = connmgr.load_connection(store.get_connection(c["id"], with_config=True))
+    if r.only and r.use_for_chat and st["state"] == "ready":
+        for cid in used:
+            spaces.set_use(mine[cid], False)
+    auth.log_event("connection.saved", f"{c['id']} unified")
+    return clean({"connection": _conn_json(store.get_connection(c["id"])), "status": st})
+
+
 # ================================================================== data connection wizard
 @app.get("/api/source-types")
 def source_types():
@@ -349,9 +592,12 @@ def _resolve(r: WizardReq) -> tuple[dict, list]:
             raise HTTPException(400, str(e)) from e
     for ref in (r.copy_from, r.connection_id):
         if ref:
-            saved = store.get_connection(ref, with_config=True)
-            if saved:
-                cfg = {**saved["config"], **cfg}
+            saved = spaces.connection(ref, with_config=True)      # only connections this person can use
+            if not saved:
+                raise HTTPException(403, "You don't have access to this connection.")
+            cfg = {**saved["config"], **cfg}
+    if str(cfg.get("auth_mode") or "").startswith("Use server") and not auth.enabled():
+        raise HTTPException(400, "The server's own Salesforce settings can only be used once an admin has switched on sign-in.")
     files = store.get_blobs(r.upload_id) if r.upload_id else []
     if not files and r.connection_id:
         files = store.get_blobs(r.connection_id)
@@ -416,10 +662,15 @@ def save_connection(r: ConnectionReq, x_user: str | None = Header(default=None))
         raise HTTPException(400, "These objects belong to Tableau, not this source. Go back and choose the source again.")
     cfg, files = _resolve(WizardReq(type=r.type, config=r.config, upload_id=r.upload_id, copy_from=r.copy_from,
                                     connection_id=r.id or r.connection_id))
-    conn = store.save_connection({"id": r.id, "name": r.name.strip() or sources.SOURCE_TYPES[r.type]["label"],
+    demo = r.id and spaces.connection(r.id)["space"] == spaces.SHARED
+    if demo:                                     # editing the shared demo data gives this space its own copy
+        r.copy_from, old, r.id = r.id, r.id, None
+    conn = store.save_connection({"id": r.id, "space": spaces.current(), "name": r.name.strip() or sources.SOURCE_TYPES[r.type]["label"],
                                   "type": r.type, "config": cfg, "objects": r.objects, "rules": r.rules,
                                   "use_for_chat": r.use_for_chat, "created_by": user_of(x_user)})
     auth.grant_connection(conn["id"])
+    if demo:
+        spaces.hide(old)
     auth.log_event("connection.saved", f"{conn['id']} {r.type}")
     if r.upload_id:
         store.move_blobs(r.upload_id, conn["id"])
@@ -427,10 +678,6 @@ def save_connection(r: ConnectionReq, x_user: str | None = Header(default=None))
         for fn, data in store.get_blobs(r.copy_from):
             store.save_blob(conn["id"], fn, data)
     st = connmgr.load_connection(store.get_connection(conn["id"], with_config=True))
-    # rebuild multi connections that include this one
-    for c in store.list_connections(with_config=True):
-        if c["kind"] == "multi" and conn["id"] in c["members"]:
-            connmgr.load_connection(c)
     return clean({"connection": _conn_json(store.get_connection(conn["id"])), "status": st})
 
 
@@ -438,9 +685,9 @@ def _conn_json(c: dict) -> dict:
     st = connmgr.STATUS.get(c["id"], {"state": "not loaded"})
     src = catalog.sources.get(c["id"])
     return {"id": c["id"], "name": c["name"], "type": c["type"], "kind": c["kind"],
-            "type_label": "Multi DB" if c["kind"] == "multi" else sources.SOURCE_TYPES.get(c["type"], {}).get("label", c["type"]),
+            "type_label": "Multi DB" if c["kind"] == "multi" else "Unified source" if c["kind"] == "unified" else sources.SOURCE_TYPES.get(c["type"], {}).get("label", c["type"]),
             "group": sources.SOURCE_TYPES.get(c["type"], {}).get("group", "databases"),
-            "objects": c["objects"], "object_count": len(c["members"]) if c["kind"] == "multi" else len(c["objects"]),
+            "objects": c["objects"], "object_count": len(c["members"]) if c["kind"] == "multi" else len(unified.tables_of(c["rules"].get("joins") or [])) if c["kind"] == "unified" else len(c["objects"]),
             "members": c["members"], "rules": c["rules"], "config_public": c["config_public"],
             "use_for_chat": c["use_for_chat"], "created_by": c["created_by"], "created_at": c["created_at"],
             "updated_at": c["updated_at"], "status": st, "tables": list(src.tables) if src else [],
@@ -450,13 +697,10 @@ def _conn_json(c: dict) -> dict:
 @app.get("/api/connections")
 def list_connections(search: str = "", type: str = "", date_from: float | None = None, date_to: float | None = None):
     out = []
-    allowed = auth.allowed_connections()
-    for c in store.list_connections():
-        if allowed is not None and c["id"] not in allowed:
-            continue
+    for c in spaces.connections():
         if search and search.lower() not in (c["name"] + " " + c["created_by"] + " " + c["type"]).lower():
             continue
-        if type and (c["type"] != type and not (type == "multi" and c["kind"] == "multi")):
+        if type and type not in (c["type"], c["kind"]):
             continue
         if date_from and c["created_at"] < date_from:
             continue
@@ -468,7 +712,7 @@ def list_connections(search: str = "", type: str = "", date_from: float | None =
 
 @app.get("/api/connections/{cid}")
 def get_connection(cid: str):
-    c = store.get_connection(cid)
+    c = spaces.connection(cid)
     if not c:
         raise HTTPException(404, "Unknown connection")
     return clean(_conn_json(c))
@@ -480,8 +724,8 @@ class UseReq(BaseModel):
 
 @app.patch("/api/connections/{cid}/use")
 def set_use(cid: str, r: UseReq):
-    store.set_use_for_chat(cid, r.use_for_chat)
-    c = store.get_connection(cid, with_config=True)
+    c = spaces.connection(cid, with_config=True)
+    spaces.set_use(c, r.use_for_chat)
     if r.use_for_chat and cid not in catalog.sources:
         connmgr.load_connection(c)
     return {"ok": True}
@@ -489,7 +733,7 @@ def set_use(cid: str, r: UseReq):
 
 @app.post("/api/connections/{cid}/reload")
 def reload_connection(cid: str):
-    c = store.get_connection(cid, with_config=True)
+    c = spaces.connection(cid, with_config=True)
     if not c:
         raise HTTPException(404, "Unknown connection")
     return clean({"status": connmgr.load_connection(c)})
@@ -497,7 +741,16 @@ def reload_connection(cid: str):
 
 @app.delete("/api/connections/{cid}")
 def delete_connection(cid: str):
-    for c in store.list_connections():
+    if spaces.connection(cid)["space"] == spaces.SHARED:
+        spaces.hide(cid)                         # the demo data disappears for this space only
+        return {"ok": True}
+    _delete_connection(cid)
+    return {"ok": True}
+
+
+def _delete_connection(cid: str):
+    space = store.get_connection(cid)["space"]
+    for c in store.list_connections(spaces=[space]):
         if c["kind"] == "multi" and cid in c["members"]:
             members = [m for m in c["members"] if m != cid]
             if len(members) < 2:
@@ -511,7 +764,9 @@ def delete_connection(cid: str):
     connmgr.unload(cid)
     if gone:
         oauth_connect.forget(gone["config"].get("oauth_ref"))
-    return {"ok": True}
+    for c in store.list_connections(with_config=True, spaces=[space]):
+        if c["kind"] == "unified" and cid in c["members"]:
+            connmgr.load_connection(c)           # shows which table is missing instead of keeping stale rows
 
 
 class MultiReq(BaseModel):
@@ -523,12 +778,13 @@ class MultiReq(BaseModel):
 
 @app.post("/api/connections/multi")
 def create_multi(r: MultiReq, x_user: str | None = Header(default=None)):
-    members = [m for m in dict.fromkeys(r.members) if store.get_connection(m)]
+    seen = {c["id"]: c for c in spaces.connections()}
+    members = [m for m in dict.fromkeys(r.members) if m in seen]
     if len(members) < 2:
         raise HTTPException(400, "Select at least 2 connections to combine.")
-    if any(store.get_connection(m)["kind"] == "multi" for m in members):
-        raise HTTPException(400, "A Multi DB connection can't include another Multi DB connection.")
-    c = store.save_connection({"name": r.name or "Multi DB connection", "type": "multi", "kind": "multi",
+    if any(seen[m]["kind"] != "single" for m in members):
+        raise HTTPException(400, "A Multi DB connection can't include another combined or unified source.")
+    c = store.save_connection({"name": r.name or "Multi DB connection", "type": "multi", "kind": "multi", "space": spaces.current(),
                                "members": members, "objects": [], "rules": {"combine": r.combine},
                                "use_for_chat": r.use_for_chat, "created_by": user_of(x_user)})
     auth.grant_connection(c["id"])
@@ -538,12 +794,11 @@ def create_multi(r: MultiReq, x_user: str | None = Header(default=None)):
 
 @app.get("/api/scope")
 def scope():
-    allowed = auth.allowed_connections()
-    visible = [c for c in store.list_connections() if allowed is None or c["id"] in allowed]
+    visible = spaces.connections()
     conns = [c for c in visible if c["use_for_chat"]]
     sc = connmgr.scoped()
     return {"connections": [{"id": c["id"], "name": c["name"], "type": c["type"], "kind": c["kind"]} for c in conns],
-            "tables": len(sc.tables), "all": len(visible)}
+            "tables": len(sc.tables), "all": len(visible), "space": _space_json()}
 
 
 @app.get("/api/sources")
@@ -557,7 +812,7 @@ def suggestions(table: str | None = None, session_id: str | None = None):
     t = sc.get(table) if table else (max(sc.tables.values(), key=lambda x: len(x.df)) if sc.tables else None)
     if not t:
         return {"suggestions": ["what data do you have?"]}
-    lp = SESSIONS.get(session_id or "", {}).get("last_plan")
+    lp = SESSIONS.get(_sess(session_id), {}).get("last_plan")
     return {"table": t.name, "suggestions": suggestions_for(t, lp)}
 
 
@@ -570,6 +825,15 @@ class AskReq(BaseModel):
     scope: list[str] | None = None
     mode: str = "auto"          # auto: engine + AI fallback when unsure · ai: AI chat · deep: AI deep analysis · engine: no AI
     ai_model: str | None = None  # a model picked in the app; empty = the best model for each task
+
+
+def _me() -> tuple:
+    return spaces.person(), spaces.current()
+
+
+def _sess(session_id: str | None) -> str:
+    """Conversation memory belongs to one person in one space, whatever id the browser sends."""
+    return f"{spaces.current()}|{spaces.person()}|{session_id or ''}"
 
 
 def _empty(msg: str, t0: float) -> dict:
@@ -589,10 +853,13 @@ def run_question(question: str, table_hint: str | None = None, scope_sel: list |
         model.load_or_train()
     sc = connmgr.scoped(scope_sel)
     if not sc.tables:
-        loading = [s for s in connmgr.STATUS.values() if s.get("state") in ("loading", "queued")]
+        loading = [c for c in spaces.connections() if connmgr.STATUS.get(c["id"], {"state": "queued"}).get("state") in ("loading", "queued")]
         return _empty("Your data is still loading — try again in a few seconds." if loading else
                       "No data is selected for chat. Open **Connections** and add a connection or switch on **Use for chat**.", t0)
-    sess = SESSIONS.setdefault(session_id, {}) if session_id else {}
+    if len(SESSIONS) > 3000:
+        for k in list(SESSIONS)[:500]:
+            SESSIONS.pop(k, None)
+    sess = SESSIONS.setdefault(_sess(session_id), {}) if session_id else {}
     history = list(sess.get("history", []))
     if session_id:
         sess["history"] = (history + [question])[-6:]
@@ -879,18 +1146,20 @@ def agent_run(r: AgentReq):
     if not sc.tables:
         raise HTTPException(400, "No data is selected. Add a connection and switch on Use for chat.")
 
+    ctx = contextvars.copy_context()             # the agent works in its own threads: it keeps this person's access
+
     def tool(q: str) -> dict:
-        return run_question(q, None, r.scope, session_id=None, mode="engine")
-    jid = agent.start(sc, tool, r.question.strip()[:500], llm.allowed_model(r.ai_model))
+        return ctx.copy().run(run_question, q, None, r.scope, None, None, "engine")
+    jid = agent.start(sc, tool, r.question.strip()[:500], llm.allowed_model(r.ai_model), _me())
     return {"job_id": jid, "ai": agent.JOBS[jid]["ai"]}
 
 
 @app.get("/api/agent/jobs/{jid}")
 def agent_job(jid: str):
-    j = agent.get(jid)
+    j = agent.get(jid, _me())
     if not j:
         raise HTTPException(404, "Unknown or expired agent run.")
-    return clean({k: v for k, v in j.items() if k != "started"} | {"elapsed_s": round(time.time() - j["started"], 1)})
+    return clean({k: v for k, v in j.items() if k not in ("started", "owner")} | {"elapsed_s": round(time.time() - j["started"], 1)})
 
 
 # ================================================================== predictions & business insights
@@ -1047,14 +1316,16 @@ class LibraryReq(BaseModel):
 
 @app.post("/api/library")
 def library_add(r: LibraryReq, x_user: str | None = Header(default=None)):
-    rid = store.add_library(r.title or r.question, r.question, r.table, [], r.result, user_of(x_user))
+    rid = store.add_library(r.title or r.question, r.question, r.table, [], r.result, user_of(x_user), spaces.current())
     return {"id": rid}
 
 
 def _mine(item: dict) -> bool:
-    """Library items: your own; before accounts existed everything was shared, so those stay visible."""
+    """Library items of the current space. In the admin's workspace each person sees their own."""
+    if item.get("space") != spaces.current():
+        return False
     u = auth.current()
-    if not u:
+    if not u or spaces.current() != spaces.ORG:
         return True
     owner = item.get("created_by") or ""
     return owner == u["email"] or "@" not in owner or u["role"] == "admin" and not auth.get_by_email(owner)
@@ -1062,7 +1333,7 @@ def _mine(item: dict) -> bool:
 
 @app.get("/api/library")
 def library_list():
-    return clean({"items": [i for i in store.list_library() if _mine(i)]})
+    return clean({"items": [i for i in store.list_library(spaces.current()) if _mine(i)]})
 
 
 @app.get("/api/library/{rid}")
@@ -1085,6 +1356,9 @@ def library_refresh(rid: str):
 
 @app.delete("/api/library/{rid}")
 def library_delete(rid: str):
+    it = store.get_library(rid)
+    if not it or not _mine(it):
+        raise HTTPException(404, "Not found")
     store.delete_library(rid)
     return {"ok": True}
 
@@ -1111,21 +1385,32 @@ def schedule_add(r: ScheduleReq, x_user: str | None = Header(default=None)):
     s["table_name"] = s.pop("table")
     s["title"] = r.title or r.question
     nxt = scheduler.next_run(s)
-    rid = store.add_schedule(**s, active=True, created_by=user_of(x_user), next_run=nxt)
+    rid = store.add_schedule(**s, active=True, created_by=user_of(x_user), next_run=nxt, space=spaces.current(), owner=spaces.person())
     return {"id": rid, "next_run": nxt, "email_enabled": scheduler.smtp_configured()}
+
+
+def _my_schedule(rid: str) -> dict:
+    s = store.get_schedule(rid)
+    if not s or not _schedule_visible(s):
+        raise HTTPException(404, "Not found")
+    return s
+
+
+def _schedule_visible(s: dict) -> bool:
+    """Schedules of the current space; in the admin's workspace, people with limited data see only their own."""
+    if s.get("space") != spaces.current():
+        return False
+    return spaces.current() != spaces.ORG or auth.allowed_connections() is None or s.get("owner") == spaces.person()
 
 
 @app.get("/api/schedules")
 def schedule_list():
-    return clean({"items": store.list_schedules(), "email_enabled": scheduler.smtp_configured()})
+    return clean({"items": [s for s in store.list_schedules(spaces.current()) if _schedule_visible(s)], "email_enabled": scheduler.smtp_configured()})
 
 
 @app.get("/api/schedules/{rid}")
 def schedule_get(rid: str):
-    s = store.get_schedule(rid)
-    if not s:
-        raise HTTPException(404, "Not found")
-    return clean(s)
+    return clean(_my_schedule(rid))
 
 
 class ActiveReq(BaseModel):
@@ -1134,18 +1419,20 @@ class ActiveReq(BaseModel):
 
 @app.patch("/api/schedules/{rid}")
 def schedule_toggle(rid: str, r: ActiveReq):
-    s = store.get_schedule(rid)
+    s = _my_schedule(rid)
     store.update_schedule(rid, active=r.active, **({"next_run": scheduler.next_run(s)} if r.active else {}))
     return {"ok": True}
 
 
 @app.post("/api/schedules/{rid}/run")
 def schedule_run(rid: str):
+    _my_schedule(rid)
     return scheduler.run_schedule(rid, run_question)
 
 
 @app.delete("/api/schedules/{rid}")
 def schedule_delete(rid: str):
+    _my_schedule(rid)
     store.delete_schedule(rid)
     return {"ok": True}
 
@@ -1260,7 +1547,8 @@ def auth_me():
     return {"enabled": auth.enabled(), "user": auth.public(u), "setup_needed": not auth.enabled(),
             "pending_admin": {"name": pend["name"], "email": pend["email"]} if pend else None,
             "persistent": auth.persistent(),
-            "can": {"edit": auth.can("editor"), "admin": auth.can("admin") and auth.enabled(),
+            "space": _space_json(),
+            "can": {"edit": auth.can("editor"), "admin": bool(u) and u["role"] == "admin",
                     "public_links": auth.can_public_link(), "share_people": auth.enabled() and auth.can_share_people()},
             "settings": st if (u and u["role"] == "admin") else None}
 
@@ -1365,6 +1653,11 @@ def auth_accept(r: AcceptReq, request: Request):
         u = auth.accept_invite(r.token, r.password, r.name)
     except ValueError as e:
         raise HTTPException(400, str(e))
+    # what this person made in this browser before having an account comes along
+    browser = request.cookies.get(spaces.PROFILE_COOKIE)
+    if who and who["status"] == "invited" and spaces.browser_ok(browser):
+        old = spaces.profile_id(browser, _who(request))
+        spaces.move(old, spaces.ORG if u.get("invited_by") == "setup" else u["id"], u["id"])
     auth.log_event("workspace.secured" if u.get("invited_by") == "setup" else "invite.accepted", "", actor=u["email"])
     return _with_session({"user": auth.public(u)}, u["id"], request)
 
@@ -1447,7 +1740,7 @@ def _send_invite(email: str, url: str, name: str, first_admin: bool = False):
 
 @app.get("/api/admin/users")
 def admin_users():
-    conns = {c["id"]: c["name"] for c in store.list_connections()}
+    conns = {c["id"]: c["name"] for c in store.list_connections(spaces=[spaces.ORG, spaces.SHARED])}
     return clean({"users": auth.list_users(), "connections": [{"id": k, "name": v} for k, v in conns.items()],
                   "persistent": auth.persistent(), "email_invites": scheduler.smtp_configured()})
 

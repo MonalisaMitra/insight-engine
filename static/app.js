@@ -78,6 +78,7 @@ function toast(msg, ms = 2600) {
 }
 function openModal(html, onReady) {
   $("#modalBox").innerHTML = html;
+  $("#modalBox").classList.remove("wide");
   $("#modal").classList.remove("hidden");
   $$("[data-close]", $("#modalBox")).forEach((b) => (b.onclick = closeModal));
   onReady && onReady($("#modalBox"));
@@ -100,7 +101,7 @@ const ICONS = {
   mysql: ["My", "#00758f"], postgresql: ["Pg", "#336791"], mssql: ["MS", "#cc2927"], oracle: ["Or", "#c74634"], aws: ["RDS", "#ff9900"],
   sqlite: ["SQ", "#0f80cc"], db: ["DB", "#6b7280"], excel: ["XLS", "#1d6f42"], csv: ["CSV", "#475569"], xml: ["XML", "#2563eb"],
   folder: ["▤", "#d4a017"], pdf: ["PDF", "#d93025"], parquet: ["PQ", "#3b82f6"], sharepoint: ["SP", "#038387"], web: ["URL", "#6b7280"],
-  tableau: ["Tb", "#e97627"], salesforce: ["SF", "#00a1e0"], multi: ["MDB", "#13756E"], sap_hana: ["SAP", "#0070f2"], powerbi: ["BI", "#c9a400"],
+  tableau: ["Tb", "#e97627"], salesforce: ["SF", "#00a1e0"], multi: ["MDB", "#13756E"], unified: ["UNI", "#E39B2E"], sap_hana: ["SAP", "#0070f2"], powerbi: ["BI", "#c9a400"],
 };
 function iconHtml(icon, big = false) {
   const t0 = typeof icon === "object" ? icon : null;
@@ -123,6 +124,7 @@ function askProfile(force = false) {
   const u = me() || {};
   if (u.name && !force) return;
   if (!force) $("#modal").dataset.locked = "1";
+  const before = u.email || u.name || "";
   openModal(`<h2>${force ? "Your profile" : "Welcome to Data Insights"}</h2>
     <p class="muted">Your name appears as <b>Created by</b> on connections, saved answers and schedules.</p>
     <form class="form" id="profForm">
@@ -130,10 +132,15 @@ function askProfile(force = false) {
       <label>Work e-mail<input name="email" type="email" value="${esc(u.email || "")}" placeholder="you@company.com"></label>
       <div class="modal-actions">${force ? `<button class="btn" type="button" data-close>Cancel</button>` : ""}<button class="btn primary">Continue</button></div>
     </form>`, (box) => {
-    $("#profForm", box).onsubmit = (e) => {
+    $("#profForm", box).onsubmit = async (e) => {
       e.preventDefault();
       const fd = new FormData(e.target);
-      lsSet("ie.user", { name: fd.get("name").trim(), email: fd.get("email").trim() });
+      const now = { name: fd.get("name").trim(), email: fd.get("email").trim() };
+      const key = (now.email || now.name).toLowerCase();
+      if (force && key !== before.toLowerCase()) { try { await post("/api/profile", { email: key }); } catch (err) { toast(esc(err.message)); return; } }
+      lsSet("ie.user", now);
+      announceProfile();
+      if (key !== before.toLowerCase()) { location.reload(); return; }      // open this profile's own space
       delete $("#modal").dataset.locked;
       closeModal();
       renderUser();
@@ -147,12 +154,13 @@ $("#avatarBtn").onclick = (e) => {
   const u = me() || {};
   const pop = $("#avatarPop");
   pop.innerHTML = `<div class="pop-head"><b>${esc(u.name || "Guest")}</b><div class="muted">${esc(u.email || "")}</div></div>
-    <button type="button" id="editProf">Edit profile</button><button type="button" id="secureWs">Secure this workspace</button><button type="button" id="signOut">Sign out</button>`;
+    ${spaceMenuHtml()}<button type="button" id="editProf">Edit profile</button><button type="button" id="secureWs">Secure this workspace</button><button type="button" id="signOut">Sign out</button>`;
   setTimeout(() => { const b = $("#secureWs"); if (b) b.onclick = () => { pop.classList.add("hidden"); switchView("admin"); }; });
   pop.classList.toggle("hidden");
+  bindSpaceMenu();
   $("#scopePop").classList.add("hidden");
   $("#editProf").onclick = () => { pop.classList.add("hidden"); askProfile(true); };
-  $("#signOut").onclick = () => { localStorage.removeItem("ie.user"); pop.classList.add("hidden"); renderUser(); askProfile(); };
+  $("#signOut").onclick = () => { localStorage.removeItem("ie.user"); announceProfile(); pop.classList.add("hidden"); renderUser(); askProfile(); };
 };
 $("#themeBtn").onclick = () => {
   const t = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
@@ -191,8 +199,9 @@ document.addEventListener("click", (e) => { const g = e.target.closest("[data-go
 async function refreshScope() {
   try {
     const s = await api("/api/scope");
-    $("#scopeBtn").textContent = s.connections.length === s.all ? "All data · your access applied"
-      : `${s.connections.length} of ${s.all} connections · ${s.tables} tables`;
+    const where = s.space && s.space.kind === "workspace" ? s.space.name + " · " : "";
+    $("#scopeBtn").textContent = where + (s.connections.length === s.all ? "All data · your access applied"
+      : `${s.connections.length} of ${s.all} connections · ${s.tables} tables`);
     return s;
   } catch { return null; }
 }
@@ -202,7 +211,7 @@ $("#scopeBtn").onclick = async (e) => {
   if (!pop.classList.contains("hidden")) { pop.classList.add("hidden"); return; }
   const { connections } = await api("/api/connections");
   pop.innerHTML = `<div class="pop-head"><b>Data used for chat</b><div class="muted">Only these connections are searched when you ask.</div></div>
-    ${connections.map((c) => `<label class="pop-row">${iconHtml(c.kind === "multi" ? "multi" : typeIcon(c.type))}<span>${esc(c.name)}</span>
+    ${connections.map((c) => `<label class="pop-row">${iconHtml(c.kind !== "single" ? c.kind : typeIcon(c.type))}<span>${esc(c.name)}</span>
       <input type="checkbox" class="switch" data-id="${c.id}" ${c.use_for_chat ? "checked" : ""}></label>`).join("") || `<div class="muted pad">No connections yet.</div>`}
     <button type="button" data-goto="connections" class="pop-link">Manage connections →</button>`;
   pop.classList.remove("hidden");
@@ -214,8 +223,15 @@ $("#scopeBtn").onclick = async (e) => {
 };
 
 /* ================================================================ chat history (stored in this browser) */
-const STORE = "insight-engine.chats.v1";
-let chats = lsGet(STORE, []);
+let STORE = "insight-engine.chats.v1";      // one list per person and space, set in openChats()
+let chats = [];
+function openChats() {
+  const old = STORE;
+  STORE = `${old}|${spaceKey()}`;
+  const legacy = lsGet(old, null);
+  if (legacy) { try { if (!localStorage.getItem(STORE)) lsSet(STORE, legacy); localStorage.removeItem(old); } catch {} }
+  chats = lsGet(STORE, []);
+}
 let currentId = null;
 function saveChats() {
   for (let i = 0; i < 25; i++) {
@@ -861,19 +877,19 @@ async function loadConnections() {
   const tb = $("tbody", t);
   if (!connections.length) tb.innerHTML = `<tr><td colspan="7" class="empty">No connections match.</td></tr>`;
   for (const c of connections) {
-    const isMulti = c.kind === "multi";
+    const isMulti = c.kind !== "single", isUni = c.kind === "unified";
     const ty = typeById(c.type);
     const st = c.status || {};
     const dot = st.state === "ready" ? "ok" : st.state === "error" ? "err" : "load";
     const reauth = st.state === "error" && String((c.config_public || {}).auth_mode || "").startsWith("Sign in with");
     const tr = document.createElement("tr");
     if (multiMode && multiSel.has(c.id)) tr.classList.add("sel");
-    tr.innerHTML = `<td><div class="name-cell">${iconHtml(isMulti ? "multi" : ty)}<div><b>${esc(c.name)}</b>
-        <div class="status ${dot}" title="${esc(st.message || "")}">${st.state === "ready" ? `${c.tables.length} table${c.tables.length === 1 ? "" : "s"} loaded${isMulti && st.message ? " · " + esc(st.message) : /as a summary/.test(st.message || "") ? " · as a summary" : ""}` : st.state === "error" ? "Error: " + esc((st.message || "").slice(0, 80)) : "Loading…"}</div>${reauth ? `<button class="linkbtn edit-only" data-a="edit" type="button">Sign in again</button>` : ""}</div></div></td>
-      <td>${esc(c.type_label)}</td><td class="num">${isMulti ? `${c.object_count} sources` : c.object_count}</td>
+    tr.innerHTML = `<td><div class="name-cell">${iconHtml(isMulti ? c.kind : ty)}<div><b>${esc(c.name)}</b>
+        <div class="status ${dot}" title="${esc(st.message || "")}">${st.state === "ready" ? `${c.tables.length} table${c.tables.length === 1 ? "" : "s"} loaded${isMulti && !isUni && st.message ? " · " + esc(st.message) : /as a summary/.test(st.message || "") ? " · as a summary" : ""}` : st.state === "error" ? "Error: " + esc((st.message || "").slice(0, 80)) : "Loading…"}</div>${reauth ? `<button class="linkbtn edit-only" data-a="edit" type="button">Sign in again</button>` : ""}</div></div></td>
+      <td>${esc(c.type_label)}</td><td class="num">${isMulti ? `${c.object_count} ${isUni ? "tables" : "sources"}` : c.object_count}</td>
       <td class="ellipsis" title="${esc(c.created_by)}">${esc(c.created_by)}</td><td>${fmtDate(c.created_at)}</td>
       <td class="c">${multiMode ? `<input type="checkbox" class="cb" ${multiSel.has(c.id) ? "checked" : ""} ${isMulti ? "disabled" : ""}>` : `<input type="checkbox" class="switch" ${c.use_for_chat ? "checked" : ""}>`}</td>
-      <td class="c manage"><button class="icon-sq" data-a="edit" title="${isMulti ? "Rename" : "Edit"}" type="button">✎</button>
+      <td class="c manage"><button class="icon-sq" data-a="edit" title="${isMulti && !isUni ? "Rename" : "Edit"}" type="button">✎</button>
         <button class="icon-sq" data-a="reload" title="Reload data" type="button">↻</button>
         <button class="icon-sq" data-a="del" title="Delete" type="button">🗑</button></td>`;
     if (multiMode) {
@@ -887,7 +903,8 @@ async function loadConnections() {
         await api(`/api/connections/${c.id}`, { method: "DELETE" }); multiSel.delete(c.id); loadConnections(); refreshScope();
       } else if (b.dataset.a === "reload") {
         b.textContent = "…"; await post(`/api/connections/${c.id}/reload`, {}); loadConnections();
-      } else if (isMulti) {
+      } else if (isUni) openUnified(c.id);
+      else if (isMulti) {
         const name = prompt("Rename Multi DB connection", c.name);
         if (name) { await post("/api/connections/multi", { name, members: c.members, combine: (c.rules || {}).combine !== false }); await api(`/api/connections/${c.id}`, { method: "DELETE" }); loadConnections(); }
       } else openWizard(c.id);
@@ -901,6 +918,7 @@ $("#addConnBtn").onclick = (e) => { e.stopPropagation(); $("#addConnMenu").class
 $$("#addConnMenu [data-add]").forEach((b) => (b.onclick = () => {
   $("#addConnMenu").classList.add("hidden");
   if (b.dataset.add === "single") openWizard();
+  else if (b.dataset.add === "unified") openUnified();
   else { multiMode = true; multiSel.clear(); loadConnections(); }
 }));
 $("#multiCancel").onclick = () => { multiMode = false; multiSel.clear(); loadConnections(); };
@@ -927,7 +945,7 @@ function resetWizard() {
   Object.assign(W, { run: (W.run || 0) + 1,       // answers that arrive for an earlier run or another source are ignored
     step: 1, type: "salesforce", tab: "apps", config: {}, credMode: "new", copyFrom: null, uploadId: null, files: [],
     objects: [], selected: new Set(), rules: { synonyms: [], calculated: [], filters: [], directions: [], notes: "" }, columns: {}, columnsKey: null,
-    name: "", editId: null, useForChat: true, nameTouched: false, account: "", reauth: false });
+    name: "", editId: null, useForChat: true, nameTouched: false, account: "", reauth: false, sfOwn: false });
 }
 async function openWizard(editId = null, presetType = null) {
   resetWizard();
@@ -1246,7 +1264,7 @@ async function renderDock() {
   let counts = {};
   try {
     const { connections } = await api("/api/connections");
-    connections.forEach((c) => { if (c.kind !== "multi") counts[c.type] = (counts[c.type] || 0) + 1; });
+    connections.forEach((c) => { if (c.kind === "single") counts[c.type] = (counts[c.type] || 0) + 1; });
   } catch {}
   list.innerHTML = sourceTypes.filter((t) => !t.hidden).map((t, i) => `
     <button type="button" class="dock-btn${counts[t.id] ? " on" : ""}" data-type="${t.id}" style="--i:${i}" aria-label="Connect ${esc(t.label)}">
@@ -1267,13 +1285,15 @@ async function refreshModel() {
   try { intents = (await api("/api/model")).intents; } catch {}
 }
 (async function boot() {
+  announceProfile();
   if (window.loadSession) { const ok = await loadSession(); if (!ok) return; }   // sign-in screen is showing
+  openChats();
   renderUser();
   $("#themeBtn").textContent = document.documentElement.dataset.theme === "dark" ? "☀" : "☾";
   applyChartTheme();
   const { types } = await api("/api/source-types");
   sourceTypes = types;
-  $("#connType").innerHTML = `<option value="">All source types</option>` + types.filter((t) => !t.hidden).map((t) => `<option value="${t.id}">${esc(t.label)}</option>`).join("") + `<option value="multi">Combined sources</option>`;
+  $("#connType").innerHTML = `<option value="">All source types</option>` + types.filter((t) => !t.hidden).map((t) => `<option value="${t.id}">${esc(t.label)}</option>`).join("") + `<option value="multi">Combined sources</option><option value="unified">Unified sources</option>`;
   renderDock();
   window.resumeSignIn && resumeSignIn();
   askProfile();
@@ -1281,6 +1301,7 @@ async function refreshModel() {
   initAi();
   refreshScope();
   await loadSources();
+  if (me()) resumeSpace();
   newChat();   // every page load starts a fresh chat; earlier chats stay in the sidebar (an unused empty chat is reused)
   // after a restart the data loads in the background; refresh the sidebar until it's ready
   let tries = 0;

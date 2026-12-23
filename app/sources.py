@@ -535,7 +535,7 @@ class _Vds:
         self.url, self.headers = url, headers
 
     def _post(self, path, body):
-        r = httpx.post(f"{self.url}/{path}", headers=self.headers, json=body, timeout=180)
+        r = httpx.post(f"{self.url}/{path}", headers=self.headers, json=body, timeout=self.seconds)
         if r.status_code >= 400:
             try:
                 j = r.json()
@@ -545,7 +545,15 @@ class _Vds:
             raise ValueError(why or f"Tableau answered with HTTP {r.status_code}")
         return r.json()
 
-    def tool(self, name, datasourceLuid, query=None, limit=None):
+    def tool(self, name, datasourceLuid, query=None, limit=None, seconds=120):
+        from .tableau_cloud import TooSlow
+        self.seconds = max(5.0, seconds)
+        try:
+            return self._answer(name, datasourceLuid, query, limit)
+        except httpx.TimeoutException:
+            raise TooSlow(f"Tableau did not answer within {int(self.seconds)} seconds") from None
+
+    def _answer(self, name, datasourceLuid, query, limit):
         ds = {"datasource": {"datasourceLuid": datasourceLuid}}
         if name == "get-datasource-metadata":
             return {"fieldGroups": [{"fields": [{**f, "name": f.get("fieldCaption") or f.get("fieldName")} for f in self._post("read-metadata", ds).get("data", [])]}]}

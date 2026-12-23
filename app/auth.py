@@ -422,10 +422,11 @@ def current() -> dict | None:
 
 def can(role: str) -> bool:
     """Open mode (no accounts yet) allows everything."""
-    if not enabled():
-        return True
+    from . import spaces
     u = current()
-    return bool(u) and RANK.get(u["role"], 0) >= RANK[role]
+    have = 3 if not enabled() else RANK.get(u["role"], 0) if u else 0
+    limit = spaces.rank()                              # inside a workspace, the role the owner gave applies as well
+    return min(have, 3 if limit is None else limit) >= RANK[role]
 
 
 def allowed_connections() -> set[str] | None:
@@ -438,8 +439,9 @@ def allowed_connections() -> set[str] | None:
 
 def grant_connection(cid: str):
     """A user who creates a connection can always use it."""
+    from . import spaces
     u = current()
-    if u and u.get("data_access") == "selected" and cid not in (u.get("connections") or []):
+    if u and spaces.current() == spaces.ORG and u.get("data_access") == "selected" and cid not in (u.get("connections") or []):
         update_user(u["id"], connections=(u.get("connections") or []) + [cid])
 
 

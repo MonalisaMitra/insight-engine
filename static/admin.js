@@ -86,9 +86,11 @@
     const pop = $("#avatarPop");
     pop.innerHTML = `<div class="pop-head"><b>${esc(u.name)}</b><div class="muted">${esc(u.email)}</div>
         <span class="role-pill ${u.role}">${ROLE_LABEL[u.role]}</span></div>
+      ${spaceMenuHtml()}
       ${u.role === "admin" ? `<button type="button" data-m="admin">Admin panel</button>` : ""}
       <button type="button" data-m="pw">Change password</button><button type="button" data-m="out">Sign out</button>`;
     pop.classList.toggle("hidden");
+    bindSpaceMenu();
     $("#scopePop").classList.add("hidden");
     $$("[data-m]", pop).forEach((b) => (b.onclick = async () => {
       pop.classList.add("hidden");
