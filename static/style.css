@@ -1053,7 +1053,7 @@ body:not(.can-edit) .app { grid-template-columns: var(--rail) minmax(0, 1fr); }
   *, *::before, *::after { animation-duration: .001ms !important; animation-iteration-count: 1 !important; transition-duration: .001ms !important; scroll-behavior: auto !important; }
 }
 
-/* ---------------- easy connect: sign-in panel, setup steps, quick-connect cards */
+/* ---------------- easy connect: sign-in panel, setup steps */
 .signin { display: flex; flex-direction: column; gap: 14px; }
 .signin .field-label { margin: 0; }
 .signin-btn { justify-content: center; padding: 13px 18px; font-size: 15.5px; border-radius: var(--r-m); gap: 10px; }
@@ -1076,13 +1076,6 @@ body:not(.can-edit) .app { grid-template-columns: var(--rail) minmax(0, 1fr); }
 .hint.warn { background: var(--signal-soft); border: 1px solid var(--summary-border); border-radius: var(--r-s); padding: 10px 12px; color: var(--text); }
 .hint.err { color: var(--bad); }
 .conn-name { max-width: 420px; margin-bottom: 16px; }
-.quick-connect { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; margin-bottom: 18px; }
-.quick-connect:empty { display: none; }
-.qc-card { display: flex; align-items: center; gap: 14px; padding: 14px 16px; text-align: left; border: 1px solid var(--border); background: var(--surface); border-radius: var(--r-m); transition: border-color .12s, background .12s; }
-.qc-card:hover { border-color: var(--accent-line); background: var(--hover-bg); }
-.qc-card b { display: block; font-size: 15px; }
-.qc-card small { color: var(--text-2); font-size: 13px; }
-.qc-go { margin-left: auto; color: var(--accent); font-size: 18px; }
 .oauth-done { display: grid; place-items: center; min-height: 100vh; padding: 20px; }
 .oauth-card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-l); padding: 32px; max-width: 420px; text-align: center; }
 .oauth-card h1 { margin: 0 0 8px; font-size: 24px; font-family: var(--f-display); }

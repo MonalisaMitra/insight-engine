@@ -1,4 +1,4 @@
-/* Browser sign-in for connectors ("Sign in with Tableau / Salesforce"), quick-connect cards and connection-string paste.
+/* Browser sign-in for connectors ("Sign in with Tableau / Salesforce") and connection-string paste.
    Used by the wizard in app.js. Tokens never reach this page: it only receives a random reference to the saved sign-in. */
 const SIGNIN = { waiting: null, timer: null };
 const providerOf = (ty) => (ty.oauth === "tableau" ? "Tableau" : "Salesforce");
@@ -152,18 +152,6 @@ async function resumeSignIn() {
   await openWizard(s.editId, s.editId ? null : s.type);
   Object.assign(W, { sfEnv: s.sfEnv, sfCustom: s.sfCustom });
   if (r) applySignIn(r); else renderForm();
-}
-
-/* ---------------- quick connect cards on the Connections page */
-function renderQuickConnect(connections) {
-  const box = $("#quickConnect");
-  if (!box) return;
-  box.innerHTML = ["tableau", "salesforce"].map(typeById).filter((t) => t.oauth && !t.hidden).map((t) => {
-    const n = connections.filter((c) => c.type === t.id).length;
-    return `<button type="button" class="qc-card" data-qc="${t.id}">${iconHtml(t, true)}<span><b>${n ? `Add another ${esc(t.label)} account` : `Connect ${esc(t.label)}`}</b>
-      <small>${n ? `${n} connected` : t.id === "tableau" ? "Sign in. No token needed" : "Sign in with your Salesforce user"}</small></span><span class="qc-go" aria-hidden="true">→</span></button>`;
-  }).join("");
-  $$("[data-qc]", box).forEach((b) => (b.onclick = () => openWizard(null, b.dataset.qc)));
 }
 
 /* ---------------- connection string -> form fields */

@@ -1247,7 +1247,6 @@ async function renderDock() {
   let counts = {};
   try {
     const { connections } = await api("/api/connections");
-    window.renderQuickConnect && renderQuickConnect(connections);
     connections.forEach((c) => { if (c.kind !== "multi") counts[c.type] = (counts[c.type] || 0) + 1; });
   } catch {}
   list.innerHTML = sourceTypes.filter((t) => !t.hidden).map((t, i) => `
