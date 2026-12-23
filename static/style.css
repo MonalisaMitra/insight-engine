@@ -1075,7 +1075,6 @@ body:not(.can-edit) .app { grid-template-columns: var(--rail) minmax(0, 1fr); }
 .copy-row code { flex: 1; min-width: 0; overflow-wrap: anywhere; background: var(--surface); border: 1px solid var(--border); padding: 6px 8px; }
 .hint.warn { background: var(--signal-soft); border: 1px solid var(--summary-border); border-radius: var(--r-s); padding: 10px 12px; color: var(--text); }
 .hint.err { color: var(--bad); }
-.conn-name { max-width: 420px; margin-bottom: 16px; }
 .oauth-done { display: grid; place-items: center; min-height: 100vh; padding: 20px; }
 .oauth-card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-l); padding: 32px; max-width: 420px; text-align: center; }
 .oauth-card h1 { margin: 0 0 8px; font-size: 24px; font-family: var(--f-display); }

@@ -209,7 +209,9 @@ Mirrors Tableau's *Connect to Data* list. Wizard tabs: **Databases · File Uploa
 
 **Tableau Cloud:** choose Tableau, then *Sign in with Tableau*. Nothing to set up: the app signs in through Tableau's hosted MCP
 service (`https://mcp.tableau.com`) and identifies itself with `/oauth/client.json`. It needs a public https address, so on a local
-copy or for Tableau Server choose *Use an access token*. Reads published data sources and views (up to `TABLEAU_ROW_LIMIT`, 50,000 rows each).
+copy or for Tableau Server choose *Use an access token*. Reads published data sources and views (up to `TABLEAU_ROW_LIMIT`, 50,000 rows each). A data source above
+`TABLEAU_MAX_CELLS` (400,000 = rows x columns, sized for a 512 MB server) is loaded as a summary: exact totals by date and the broader
+dimensions, without the finest detail such as order numbers. Raise both on a larger server.
 
 **Salesforce / Data Cloud:** choose Salesforce, then *Sign in with Salesforce*. Each org needs one External Client App, once:
 

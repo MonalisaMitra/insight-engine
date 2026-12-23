@@ -47,6 +47,18 @@ def safe_name(name: str) -> str:
     return name[:80] or "table"
 
 
+def share_text(df: pd.DataFrame) -> pd.DataFrame:
+    """Repeated words ("East", "Closed Won") are stored once instead of once per row. Values and types don't change."""
+    for i, t in enumerate(df.dtypes):
+        if t == object:
+            col, pool = df.iloc[:, i], {}
+            try:
+                df.isetitem(i, pd.Series([pool.setdefault(v, v) if type(v) is str else v for v in col], index=df.index, dtype=object))
+            except TypeError:
+                pass
+    return df
+
+
 class Catalog:
     def __init__(self) -> None:
         self.tables: dict[str, Table] = {}
@@ -74,7 +86,7 @@ class Catalog:
                     key = f"{base} ({i})"
                     i += 1
                 auto_syn = dict(df.attrs.get("ie_synonyms") or {})
-                df = clean_dataframe(df)
+                df = share_text(clean_dataframe(df))
                 syn = {k: v for k, v in auto_syn.items() if v in df.columns}
                 syn |= {str(r["term"]).strip().lower(): r["column"] for r in rules.get("synonyms") or []
                        if r.get("term") and r.get("column") in df.columns and (not r.get("table") or r["table"] == tname)}

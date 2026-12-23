@@ -259,6 +259,9 @@ def _flatten(rec: dict, prefix="") -> dict:
     return out
 
 
+_REFUSED: dict[tuple[str, str], set] = {}
+
+
 def _reason(e: Exception) -> str:
     """Salesforce's own explanation, without the long request address in front of it."""
     c = getattr(e, "content", None)
@@ -286,6 +289,8 @@ def _bad_column(e: Exception, soql: str, paths: list[str]) -> str | None:
 
 def _read(sf, name: str, cols: list, limit: int, total: int | None) -> tuple[pd.DataFrame, list]:
     """Reads the object, leaving out any column this org or user can't query instead of giving up on the whole object."""
+    known = _REFUSED.setdefault((sf.sf_instance, name), set())      # found out on an earlier read
+    cols = [c for c in cols if c[0] not in known] or cols
     first = None
     simpler = [lambda cs: [c for c in cs if "." not in c[0]], lambda cs: cs[:60], lambda cs: [c for c in cs if c[0] in ("Id", "Name")]]
     for _ in range(60):
@@ -310,6 +315,8 @@ def _read(sf, name: str, cols: list, limit: int, total: int | None) -> tuple[pd.
             if not fewer:
                 raise first from None
             log.info("Salesforce %s: retrying without %s (%s)", name, bad or f"{len(cols) - len(fewer)} columns", _reason(e)[-160:].replace("\n", " "))
+            if bad:
+                known.add(bad)
             cols = fewer
     raise first
 

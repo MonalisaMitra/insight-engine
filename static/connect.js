@@ -14,6 +14,7 @@ function methodSwitch(ty) {
 function bindMethodSwitch(ty, box) {
   $$("[data-way]", box).forEach((b) => (b.onclick = () => {
     stopSignIn();
+    W.copyFrom = null; W.credMode = "new";
     W.config.auth_mode = b.dataset.way === "browser" ? browserMode(ty) : (ty.oauth === "tableau" ? "Personal access token" : "OAuth client credentials");
     setStatus("");
     renderForm();
@@ -25,7 +26,10 @@ async function renderSignIn(ty, box) {
   if (!usesBrowser(ty)) return false;
   W.config.auth_mode = browserMode(ty);
   const who = providerOf(ty), sf = ty.oauth === "salesforce";
-  const signedIn = !!W.config.oauth_ref;
+  const signedIn = !!W.config.oauth_ref || !!W.copyFrom;
+  const mine = signedIn ? [] : (await api("/api/connections?type=" + ty.id).catch(() => ({ connections: [] }))).connections
+    .filter((c) => c.id !== W.editId && c.config_public.auth_mode === browserMode(ty));
+  if (W.type !== ty.id || !box.isConnected) return true;
   $("#wizNext").classList.toggle("hidden", !signedIn && !(W.editId && !W.reauth));
   let st = { ready: true };
   if (sf) {
@@ -36,6 +40,7 @@ async function renderSignIn(ty, box) {
   }
   const needsSetup = sf && !st.ready && !st.blank && !st.error;
   box.innerHTML = `${methodSwitch(ty)}
+    <label class="field">Connection name<input id="connName" value="${esc(W.name)}"></label>
     <div class="signin">
       ${signedIn ? `<div class="signed"><span class="tick">✓</span><div><b>Signed in with ${who}</b><div class="muted small">${esc(W.account || "Ready to choose your data")}</div></div></div>
         <button type="button" class="linkbtn" id="signAgain">Use a different account</button>`
@@ -45,16 +50,23 @@ async function renderSignIn(ty, box) {
           ${W.sfEnv === "custom" ? `<label class="field">Paste your Salesforce address<input id="sfCustom" value="${esc(W.sfCustom || "")}" placeholder="https://acme.my.salesforce.com" autocomplete="off"></label>
             ${st.error ? `<div class="hint err">${esc(st.error)}</div>` : ""}` : ""}` : ""}
         ${needsSetup ? setupHtml(st) : `<button type="button" class="btn primary signin-btn" id="signInBtn" ${st.ready ? "" : "disabled"}>${ty.logo ? `<span class="signin-logo"><img src="${ty.logo}" alt=""></span>` : ""}${W.editId ? "Sign in again" : `Sign in with ${who}`}</button>
+        ${mine.length ? `<label class="field">Or use a sign-in you already saved<select id="savedSign"><option value="">Choose…</option>${mine.map((c) => `<option value="${c.id}">${esc(c.name)}</option>`).join("")}</select></label>` : ""}
         <p class="muted small signin-note">${sf ? "A Salesforce window opens. Sign in as usual and choose Allow. You only see the records your user can see."
           : "A Tableau window opens. Sign in as usual and approve access. No token to create, and you only see what your user can see. If you use several sites, pick the right one in that window."}</p>`}`}
     </div>
     ${ty.oauth === "tableau" && !signedIn ? `<div class="hint">For Tableau Cloud. On your own Tableau Server, choose “Use an access token”.</div>` : ""}
     ${!SESSION.enabled ? `<div class="hint warn">Sign-in for this app is off, so anyone with its link can see the data you connect. Turn it on under <a href="#" data-goto="admin">Admin</a> before connecting company data.</div>` : ""}`;
   bindMethodSwitch(ty, box);
+  $("#connName").oninput = (e) => { W.name = e.target.value; W.nameTouched = true; };
+  if ($("#savedSign")) $("#savedSign").onchange = (e) => {
+    if (!e.target.value) return;
+    W.copyFrom = e.target.value; W.credMode = "copy"; W.account = `From “${mine.find((c) => c.id === W.copyFrom).name}”`;
+    renderForm();
+  };
   $$("[data-env]", box).forEach((b) => (b.onclick = () => { stopSignIn(); W.sfEnv = b.dataset.env; setStatus(""); renderForm(); }));
   if ($("#sfCustom")) $("#sfCustom").onchange = (e) => { W.sfCustom = e.target.value; renderForm(); };
   if ($("#signInBtn")) $("#signInBtn").onclick = () => startSignIn(ty);
-  if ($("#signAgain")) $("#signAgain").onclick = () => { delete W.config.oauth_ref; W.account = ""; W.reauth = true; renderForm(); };
+  if ($("#signAgain")) $("#signAgain").onclick = () => { delete W.config.oauth_ref; W.copyFrom = null; W.credMode = "new"; W.account = ""; W.reauth = true; renderForm(); };
   if (needsSetup) bindSetup(ty, box, st);
   return true;
 }

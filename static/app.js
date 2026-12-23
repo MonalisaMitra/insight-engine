@@ -869,7 +869,7 @@ async function loadConnections() {
     const tr = document.createElement("tr");
     if (multiMode && multiSel.has(c.id)) tr.classList.add("sel");
     tr.innerHTML = `<td><div class="name-cell">${iconHtml(isMulti ? "multi" : ty)}<div><b>${esc(c.name)}</b>
-        <div class="status ${dot}" title="${esc(st.message || "")}">${st.state === "ready" ? `${c.tables.length} table${c.tables.length === 1 ? "" : "s"} loaded${isMulti && st.message ? " · " + esc(st.message) : ""}` : st.state === "error" ? "Error: " + esc((st.message || "").slice(0, 80)) : "Loading…"}</div>${reauth ? `<button class="linkbtn edit-only" data-a="edit" type="button">Sign in again</button>` : ""}</div></div></td>
+        <div class="status ${dot}" title="${esc(st.message || "")}">${st.state === "ready" ? `${c.tables.length} table${c.tables.length === 1 ? "" : "s"} loaded${isMulti && st.message ? " · " + esc(st.message) : /as a summary/.test(st.message || "") ? " · as a summary" : ""}` : st.state === "error" ? "Error: " + esc((st.message || "").slice(0, 80)) : "Loading…"}</div>${reauth ? `<button class="linkbtn edit-only" data-a="edit" type="button">Sign in again</button>` : ""}</div></div></td>
       <td>${esc(c.type_label)}</td><td class="num">${isMulti ? `${c.object_count} sources` : c.object_count}</td>
       <td class="ellipsis" title="${esc(c.created_by)}">${esc(c.created_by)}</td><td>${fmtDate(c.created_at)}</td>
       <td class="c">${multiMode ? `<input type="checkbox" class="cb" ${multiSel.has(c.id) ? "checked" : ""} ${isMulti ? "disabled" : ""}>` : `<input type="checkbox" class="switch" ${c.use_for_chat ? "checked" : ""}>`}</td>
@@ -959,9 +959,8 @@ function renderWizard() {
     li.classList.toggle("done", n < W.step);
   });
   $("#wizBack").textContent = W.step === 1 ? "Cancel" : "Back";
-  $("#wizNext").textContent = { 1: "Test & continue", 2: W.editId ? "Save changes" : "Connect", 3: "Continue", 4: W.editId ? "Save changes" : "Connect" }[W.step];
+  $("#wizNext").textContent = { 1: "Test & continue", 2: "Continue", 3: "Continue", 4: W.editId ? "Save changes" : "Save & go live" }[W.step];
   $("#wizNext").classList.remove("hidden");
-  $("#wizRules").classList.toggle("hidden", W.step !== 2);
   $("#wizNext").disabled = false;
   const body = $("#wizBody");
   body.oninput = body.onchange = null;
@@ -1020,8 +1019,8 @@ async function renderForm() {
   const isDb = ty.fields.some((f) => f.key === "host");
   box.innerHTML = `${swap}<label class="field">Connection name<input id="connName" value="${esc(W.name)}"></label>
     ${isDb ? `<label class="field">Have a connection string? Paste it to fill in the form<input id="connString" autocomplete="off" spellcheck="false" placeholder="Server=…;Database=…;User Id=…  or  postgresql://user@host/db"></label>` : ""}
-    ${canCopy && saved.length ? `<div class="seg2"><button type="button" data-cm="new" class="${W.credMode === "new" ? "active" : ""}">${W.editId ? "Keep / change credentials" : "Enter new credentials"}</button>
-      <button type="button" data-cm="copy" class="${W.credMode === "copy" ? "active" : ""}">Copy from a saved connection</button></div>` : ""}
+    ${canCopy ? `<div class="seg2"><button type="button" data-cm="new" class="${W.credMode === "new" ? "active" : ""}">${W.editId ? "Keep / change credentials" : "Enter new credentials"}</button>
+      <button type="button" data-cm="copy" class="${W.credMode === "copy" ? "active" : ""}" ${saved.length ? "" : "disabled title='No saved connections of this type yet'"}>Copy from a saved connection</button></div>` : ""}
     ${W.credMode === "copy" ? `<label class="field">Saved connection<select id="copySel"><option value="">Choose…</option>${saved.map((c) => `<option value="${c.id}" ${W.copyFrom === c.id ? "selected" : ""}>${esc(c.name)}</option>`).join("")}</select></label>` : ""}
     ${upload ? `<label class="drop" id="drop"><input type="file" ${upload === "folder" ? "webkitdirectory directory multiple" : `multiple accept="${upload.join(",")}"`}>
         <span>${W.files.length ? W.files.map(esc).join("<br>") : `${upload === "folder" ? "Choose a folder" : "Drop files here or click to browse"}${ty.upload_optional ? " (optional)" : ""}<br><small>${upload === "folder" ? "CSV, Excel, JSON, XML, Parquet and PDF files inside it" : upload.join(" · ")}</small>`}</span></label>
@@ -1098,26 +1097,22 @@ function fieldHtml(f) {
 function wizStep2() {
   const body = $("#wizBody");
   const kinds = [...new Set(W.objects.map((o) => o.kind))];
-  body.innerHTML = `<label class="field conn-name">Connection name<input id="connName2" value="${esc(W.name)}"></label>
-    <p class="lead">${W.objects.some((o) => o.recommended) && !W.editId ? "We picked a good starting set. Change it if you like, then connect." : "Choose what to bring in, then connect."}</p>
+  body.innerHTML = `<p class="lead">Keep only the tables that matter. Fewer objects mean faster, sharper answers.</p>
     <div class="obj-tools"><div class="search"><span>⌕</span><input id="objSearch" placeholder="Search ${W.objects.length} objects"></div>
       ${kinds.length > 1 ? `<select id="objKind"><option value="">All kinds</option>${kinds.map((k) => `<option>${esc(k)}</option>`).join("")}</select>` : ""}
       <button type="button" class="linkbtn" id="selAll">Select all</button><button type="button" class="linkbtn" id="selNone">Clear</button>
       <span class="muted" id="selCount"></span></div>
     <div class="obj-list" id="objList"></div>`;
-  W.initial = new Set(W.selected);
   const count = () => { $("#selCount").textContent = `${W.selected.size} of ${W.objects.length} selected`; };
   const draw = () => {
     const q = ($("#objSearch").value || "").toLowerCase();
     const k = $("#objKind")?.value || "";
     const rows = W.objects.filter((o) => (!q || o.name.toLowerCase().includes(q) || (o.detail || "").toLowerCase().includes(q)) && (!k || o.kind === k));
-    rows.sort((a, b) => W.initial.has(b.name) - W.initial.has(a.name));     // the starting set stays on top
     $("#objList").innerHTML = rows.map((o) => `<label class="obj-row ${W.selected.has(o.name) ? "sel" : ""}"><input type="checkbox" data-n="${esc(o.name)}" ${W.selected.has(o.name) ? "checked" : ""}>
       <span class="obj-name">${esc(o.name)}</span><span class="kind">${esc(o.kind)}</span><span class="muted small">${esc(o.detail || "")}</span></label>`).join("") || `<div class="empty">Nothing matches.</div>`;
     $$("#objList input").forEach((i) => (i.onchange = () => { i.checked ? W.selected.add(i.dataset.n) : W.selected.delete(i.dataset.n); i.closest(".obj-row").classList.toggle("sel", i.checked); count(); }));
     count();
   };
-  $("#connName2").oninput = (e) => { W.name = e.target.value; W.nameTouched = true; };
   $("#objSearch").oninput = draw;
   if ($("#objKind")) $("#objKind").onchange = draw;
   $("#selAll").onclick = () => { W.objects.forEach((o) => W.selected.add(o.name)); draw(); };
@@ -1211,17 +1206,18 @@ $("#wizNext").onclick = async () => {
       if (!W.objects.length) throw new Error("Connected, but no tables or views were found.");
       const names = new Set(W.objects.map((o) => o.name));
       W.selected = new Set([...W.selected].filter((s) => names.has(s)));
-      if (!W.selected.size) W.objects.filter((o) => o.recommended).forEach((o) => W.selected.add(o.name));
       if (!W.selected.size && W.objects.length <= 12) W.objects.forEach((o) => W.selected.add(o.name));
       const label = (r.info || {}).org_name || (r.info || {}).site || W.config.database;
       if (/—\s*$/.test(W.name)) W.name = label ? `${ty.label} — ${label}` : ty.label;
       toast(`Connected${r.info && r.info.server_version ? ` to ${esc(r.info.dialect)} ${esc(r.info.server_version)}` : ""} · ${r.objects.length} objects found.`);
       W.step = 2;
+    } else if (W.step === 2) {
+      if (!W.selected.size) throw new Error("Select at least one object.");
+      W.step = 3;
     } else if (W.step === 3) {
       W.step = 4;
     } else {
-      if (!W.selected.size) throw new Error("Select at least one object.");
-      setStatus(`<span class="spinner"></span> Connecting and loading ${W.selected.size} object${W.selected.size === 1 ? "" : "s"}…`);
+      setStatus(`<span class="spinner"></span> Saving and loading data… Large sources can take a few minutes.`);
       const objs = W.objects.filter((o) => W.selected.has(o.name)).map((o) => ({ name: o.name, kind: o.kind, ...(o.ref ? { ref: o.ref } : {}) }));
       const r = await post("/api/connections", { id: W.editId, name: W.name.trim().replace(/—\s*$/, "").trim() || typeById(W.type).label, type: W.type,
         config: W.config, upload_id: W.uploadId, copy_from: W.copyFrom, connection_id: W.editId, objects: objs, rules: W.rules, use_for_chat: W.useForChat });
@@ -1230,7 +1226,7 @@ $("#wizNext").onclick = async () => {
         W.editId = r.connection.id;                    // trying again updates this one instead of adding a copy
         throw new Error("Saved, but loading failed: " + r.status.message);
       }
-      toast(`“${esc(r.connection.name)}” is live · ${r.connection.tables.length} table(s) ready${W.useForChat ? " for chat" : ""}.`, 3500);
+      toast(`“${esc(r.connection.name)}” is live · ${r.connection.tables.length} table(s) ready${W.useForChat ? " for chat" : ""}.${/as a summary/.test(r.status.message || "") ? `<br>${esc(r.status.message)}` : ""}`, /as a summary/.test(r.status.message || "") ? 12000 : 3500);
       refreshScope();
       switchView("connections");
       return;
@@ -1241,11 +1237,6 @@ $("#wizNext").onclick = async () => {
   } finally {
     if (!moved()) btn.disabled = false;
   }
-};
-
-$("#wizRules").onclick = () => {
-  if (!W.selected.size) { setStatus("Select at least one object.", "err"); return; }
-  W.step = 3; renderWizard();
 };
 
 /* ================================================================ connector dock (right side) */

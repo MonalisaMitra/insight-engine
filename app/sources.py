@@ -528,7 +528,39 @@ class _signed:
             pass
 
 
-def _tableau_load(c, objects):
+class _Vds:
+    """VizQL Data Service with an access token, answering like the hosted service so both share one loader."""
+
+    def __init__(self, url, headers):
+        self.url, self.headers = url, headers
+
+    def _post(self, path, body):
+        r = httpx.post(f"{self.url}/{path}", headers=self.headers, json=body, timeout=180)
+        if r.status_code >= 400:
+            try:
+                j = r.json()
+                why = f"{j.get('errorCode', '')} {j.get('message', '')}".strip()
+            except ValueError:
+                why = ""
+            raise ValueError(why or f"Tableau answered with HTTP {r.status_code}")
+        return r.json()
+
+    def tool(self, name, datasourceLuid, query=None, limit=None):
+        ds = {"datasource": {"datasourceLuid": datasourceLuid}}
+        if name == "get-datasource-metadata":
+            return {"fieldGroups": [{"fields": [{**f, "name": f.get("fieldCaption") or f.get("fieldName")} for f in self._post("read-metadata", ds).get("data", [])]}]}
+        opts = {"returnFormat": "OBJECTS", "disaggregate": False}
+        try:
+            return self._post("query-datasource", {**ds, "query": query, "options": {**opts, "rowLimit": limit}})
+        except ValueError as e:
+            if "rowlimit" not in str(e).lower():           # older Tableau versions don't know rowLimit
+                raise
+            j = self._post("query-datasource", {**ds, "query": query, "options": opts})
+            return {"data": (j.get("data") or [])[:limit]}
+
+
+def _tableau_load(c, objects, limit=None):
+    from .tableau_cloud import _datasource
     server = _tableau_sign_in(c)
     frames, warns = [], []
     with _signed(server):
@@ -544,16 +576,10 @@ def _tableau_load(c, objects):
                     df = pd.read_csv(io.BytesIO(b"".join(v.csv))).head(ROW_LIMIT)
                     frames.append((name, df, name.split(" / ")[0], "view"))
                 elif ref.get("datasource_id"):
-                    meta = httpx.post(f"{vds}/read-metadata", headers=hdr, json={"datasource": {"datasourceLuid": ref["datasource_id"]}}, timeout=60)
-                    meta.raise_for_status()
-                    fields = [f.get("fieldCaption") or f.get("fieldName") for f in meta.json().get("data", [])][:60]
-                    q = httpx.post(f"{vds}/query-datasource", headers=hdr, timeout=180, json={
-                        "datasource": {"datasourceLuid": ref["datasource_id"]},
-                        "query": {"fields": [{"fieldCaption": f} for f in fields if f]},
-                        "options": {"returnFormat": "OBJECTS", "disaggregate": False}})
-                    q.raise_for_status()
-                    from .tableau_cloud import tidy
-                    frames.append((name, tidy(pd.DataFrame(q.json().get("data", []))).head(ROW_LIMIT), "Published data sources", "datasource"))
+                    df, note = _datasource(_Vds(vds, hdr), ref["datasource_id"], min(limit or ROW_LIMIT, ROW_LIMIT))
+                    if note:
+                        warns.append(f"'{name}' {note}")
+                    frames.append((name, df, "Published data sources", "datasource"))
             except Exception as e:  # noqa: BLE001
                 warns.append(f"'{name}' skipped: {e}")
     return frames, warns
@@ -642,7 +668,7 @@ def load(type_: str, c: dict, objects: list, files: list, limit: int | None = No
         if _tableau_browser(c):
             from . import tableau_cloud
             return tableau_cloud.load(c, objects, limit)
-        return _tableau_load(c, objects)
+        return _tableau_load(c, objects, limit)
     if type_ == "powerbi":
         from . import powerbi
         return powerbi.load(c, objects, limit)

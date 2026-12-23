@@ -109,6 +109,8 @@ class FakeSF:
 def install(monkeypatch):
     import simple_salesforce
     monkeypatch.setattr(simple_salesforce, "Salesforce", FakeSF)
+    from app import salesforce
+    salesforce._REFUSED.clear()
     CALLS["bulk"] = 0
     CALLS["init"].clear()
     return CALLS

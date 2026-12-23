@@ -1,6 +1,8 @@
 """Keeps the in-memory catalog in sync with saved connections (load, reload, combine, scope)."""
 from __future__ import annotations
 
+import ctypes
+import gc
 import logging
 import os
 import threading
@@ -14,14 +16,32 @@ from .catalog import ScopedCatalog, catalog
 
 log = logging.getLogger("insight-engine")
 STATUS: dict[str, dict] = {}     # connection id -> {state, message, tables, loaded_at}
-_lock = threading.Lock()
+_lock = threading.RLock()
 
 
 def _set(cid, **kw):
     STATUS[cid] = {**STATUS.get(cid, {}), **kw}
 
 
+def _give_back_memory():
+    """Loading needs several times the memory of the finished table; hand it back to the system afterwards."""
+    gc.collect()
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except (OSError, AttributeError):         # not Linux
+        pass
+
+
 def load_connection(conn: dict) -> dict:
+    """One at a time: two big loads together could exceed a small server's memory."""
+    with _lock:
+        try:
+            return _load_connection(conn)
+        finally:
+            _give_back_memory()
+
+
+def _load_connection(conn: dict) -> dict:
     """conn must include 'config' (decrypted). Loads (or reloads) it into the catalog."""
     cid = conn["id"]
     _set(cid, state="loading", message="", started=time.time())

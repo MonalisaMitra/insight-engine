@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import io
 import json
+import logging
 import os
 import re
 
@@ -14,7 +15,9 @@ import pandas as pd
 
 from . import oauth_connect
 
+log = logging.getLogger("insight-engine")
 ROW_LIMIT = min(int(os.environ.get("IE_ROW_LIMIT", 200_000)), int(os.environ.get("TABLEAU_ROW_LIMIT", 50_000)))
+MAX_CELLS = int(os.environ.get("TABLEAU_MAX_CELLS", 400_000))     # rows x columns kept per data source; the free 512 MB plan holds this comfortably
 MAX_LIST = 2000
 PROTOCOL = "2025-06-18"
 
@@ -171,27 +174,135 @@ def tidy(df: pd.DataFrame) -> pd.DataFrame:
     return df.rename(columns=new)
 
 
-def _datasource(cl: Client, luid: str, limit: int) -> pd.DataFrame:
-    meta = cl.tool("get-datasource-metadata", datasourceLuid=luid)
-    fields = [f for g in (meta.get("fieldGroups") if isinstance(meta, dict) else None) or [] for f in g.get("fields") or []]
-    names: dict[str, bool] = {}
-    for f in fields:
-        if f.get("name"):
-            names.setdefault(f["name"], (f.get("columnClass") or "COLUMN") == "COLUMN")
-    if not names:
-        raise ValueError("no readable fields")
-    err = None
-    for pick in (list(names)[:60], [n for n, plain in names.items() if plain][:60]):   # second try leaves out calculations
+class TooLarge(ValueError):
+    pass
+
+
+_IDISH = re.compile(r"\b(id|ids|no|number|key|code|name|phone|e-?mail|address|url|description|comments?|notes?|zip|postal)\b", re.I)
+
+
+def _query(cl, luid: str, fields: list[dict], limit: int) -> pd.DataFrame:
+    try:
+        j = cl.tool("query-datasource", datasourceLuid=luid, query={"fields": fields}, limit=limit)
+    except oauth_connect.SignInError:
+        raise
+    except ValueError as e:
+        if re.search(r"too large|exceeds the limit|reduce the (return|response)|400804", str(e), re.I):
+            raise TooLarge(str(e)) from None
+        raise
+    return tidy(pd.DataFrame((j.get("data") if isinstance(j, dict) else None) or []))
+
+
+def _stats(cl, luid: str, dims: list[dict]) -> tuple[int, dict]:
+    """(number of rows, {dimension: distinct values}) from one small summary query. (0, {}) when Tableau can't say."""
+    for pick in (dims, [d for d in dims if d["plain"]]):
         if not pick:
             continue
+        ask = [{"fieldCaption": d["name"], "function": fn, "fieldAlias": f"{p}{i}"} for i, d in enumerate(pick) for p, fn in (("d", "COUNTD"), ("n", "COUNT"))]
         try:
-            j = cl.tool("query-datasource", datasourceLuid=luid, query={"fields": [{"fieldCaption": n} for n in pick]}, limit=limit)
-            return tidy(pd.DataFrame(j.get("data") or [] if isinstance(j, dict) else []))
+            row = _query(cl, luid, ask, 5).iloc[0]
+            return int(max(row[f"n{i}"] or 0 for i in range(len(pick)))), {d["name"]: int(row[f"d{i}"] or 0) for i, d in enumerate(pick)}
         except oauth_connect.SignInError:
             raise
-        except ValueError as e:
-            err = e
-    raise err
+        except (ValueError, KeyError, IndexError, TypeError):
+            continue
+    return 0, {}
+
+
+def _levels(dims: list[dict], distinct: dict, n: int):
+    """Ever coarser choices: (dimensions to group by, date precision). The most complete date is always kept."""
+    dates = [d for d in dims if d["type"] in ("DATE", "DATETIME")]
+    main = max(dates, key=lambda d: distinct.get(d["name"], 1), default=None)
+    size = lambda d: distinct.get(d["name"]) if distinct else (10 ** 6 if _IDISH.search(d["name"]) else 60)     # noqa: E731
+    others = sorted((d for d in dims if d is not main), key=lambda d: size(d) or 0)
+    seen = set()
+
+    def level(keep, unit):
+        key = (tuple(d["name"] for d in keep), unit)
+        if key not in seen:
+            seen.add(key)
+            return [([main] if main else []) + keep, unit]
+        return None
+    out = []
+    for cap, unit in ((max(n // 2, 3000) if n else 10 ** 5, "TRUNC_DAY"), (2000, "TRUNC_DAY"), (300, "TRUNC_DAY"), (60, "TRUNC_DAY"), (60, "TRUNC_MONTH")):
+        out.append(level([d for d in others if (size(d) or 0) <= cap and (cap > 300 or d not in dates)], unit))
+    rest = [d for d in others if (size(d) or 0) <= 60 and d not in dates]
+    while rest:
+        rest = rest[:-1]
+        out.append(level(rest, "TRUNC_MONTH"))
+    return [x for x in out if x]
+
+
+def _datasource(cl, luid: str, limit: int) -> tuple[pd.DataFrame, str]:
+    """Rows of a published data source, and a note when it had to be summarised.
+
+    A source that is too big for Tableau to send, or for this server to hold, is grouped by its broader dimensions instead of
+    being cut off: totals stay right, only the finest detail (such as order numbers) is left out."""
+    meta = cl.tool("get-datasource-metadata", datasourceLuid=luid)
+    fields: dict[str, dict] = {}
+    for g in (meta.get("fieldGroups") if isinstance(meta, dict) else None) or []:
+        for f in g.get("fields") or []:
+            t, role = f.get("dataType") or "", str(f.get("role") or "").upper()
+            if not f.get("name") or f.get("columnClass") == "TABLE_CALCULATION" or t in ("SPATIAL", "UNKNOWN"):
+                continue
+            dim = role == "DIMENSION" if role in ("DIMENSION", "MEASURE") else t in ("STRING", "BOOLEAN", "DATE", "DATETIME")
+            fields.setdefault(f["name"], {"name": f["name"], "type": t, "dim": dim, "plain": (f.get("columnClass") or "COLUMN") == "COLUMN"})
+    if not fields:
+        raise ValueError("no readable fields")
+    every = list(fields.values())[:60]
+    peek = limit <= 1000                                    # only a look at the columns, for the Rules step
+    dims, measures = [f for f in every if f["dim"]], [f for f in every if not f["dim"]]
+    n, distinct = (0, {}) if peek else _stats(cl, luid, dims)
+    err = None
+    if peek or n * len(every) <= MAX_CELLS:                 # small enough, or size unknown: ask for everything
+        for pick in (every, [f for f in every if f["plain"]]):   # second try leaves out calculations
+            if not pick:
+                continue
+            try:
+                cap = limit if peek else min(limit, MAX_CELLS // len(pick) + 1)
+                df = _query(cl, luid, [{"fieldCaption": f["name"]} for f in pick], cap)
+                if peek or len(df) < cap:
+                    return df, ""
+                break                                       # more rows than fit: summarise rather than cut off
+            except oauth_connect.SignInError:
+                raise
+            except TooLarge as e:
+                err = e
+                break
+            except ValueError as e:
+                err = e
+        else:
+            raise err
+    if not measures and not dims:
+        raise err or ValueError("no readable fields")
+    count_of = max((d for d in dims), key=lambda d: distinct.get(d["name"], 0), default=None)
+    extra = [{"fieldCaption": count_of["name"], "function": "COUNT", "fieldAlias": "Records"}] if count_of and "Records" not in fields else []
+    for keep, unit in _levels(dims, distinct, n):
+        for meas in (measures, [m for m in measures if m["plain"]]):
+            ask = [{"fieldCaption": d["name"], "function": unit, "fieldAlias": d["name"]} if d["type"] in ("DATE", "DATETIME") else {"fieldCaption": d["name"]}
+                   for d in keep] + [{"fieldCaption": m["name"]} for m in meas] + extra
+            if not ask:
+                continue
+            cap = min(limit, (500 if peek else MAX_CELLS // len(ask) + 1))
+            try:
+                df = _query(cl, luid, ask, cap)
+            except oauth_connect.SignInError:
+                raise
+            except TooLarge as e:
+                err = e
+                break
+            except ValueError as e:
+                err = e
+                continue
+            if len(df) >= cap and not peek:
+                break                                       # still too many rows: go one level coarser
+            left = [d["name"] for d in dims if d not in keep]
+            size = f"{n:,} rows are" if n else "it is"
+            note = (f"loaded as a summary because {size} too many to load in full: {len(df):,} rows"
+                    + (f" by {'month' if unit == 'TRUNC_MONTH' else 'day'}" if any(d["type"] in ("DATE", "DATETIME") for d in keep) else "") + (f", without {', '.join(left[:6])}{' and others' if len(left) > 6 else ''}" if left else "")
+                    + ". Totals are exact; averages are approximate.")
+            return df, note
+    raise err or ValueError("this data source is too large to summarise")
 
 
 def _view(cl: Client, vid: str, limit: int) -> pd.DataFrame:
@@ -219,7 +330,10 @@ def load(c: dict, objects: list, limit: int | None = None) -> tuple[list, list]:
             name, ref = (o, {}) if isinstance(o, str) else (o["name"], o.get("ref") or {})
             try:
                 if ref.get("datasource_id"):
-                    df, group, kind = _datasource(cl, ref["datasource_id"], limit), "Published data sources", "datasource"
+                    df, note = _datasource(cl, ref["datasource_id"], limit)
+                    group, kind = "Published data sources", "datasource"
+                    if note:
+                        warns.append(f"'{name}' {note}")
                 elif ref.get("view_id"):
                     df, group, kind = _view(cl, ref["view_id"], limit), name.split(" / ")[0], "view"
                 else:
@@ -233,6 +347,7 @@ def load(c: dict, objects: list, limit: int | None = None) -> tuple[list, list]:
             except oauth_connect.SignInError:
                 raise
             except Exception as e:  # noqa: BLE001
+                log.warning("Tableau %s could not be read: %s", name, str(e)[:300])
                 warns.append(f"'{name}' skipped: {str(e)[:200]}")
     if objects and not frames:
         raise ValueError("Signed in, but nothing could be read. " + " ".join(warns)[:300])
