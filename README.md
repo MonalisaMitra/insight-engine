@@ -205,6 +205,22 @@ Mirrors Tableau's *Connect to Data* list. Wizard tabs: **Databases · File Uploa
 | Cloud storage | Amazon S3, Azure Data Lake Gen2, Box, Dropbox, Google Drive, OneDrive & SharePoint Online, SharePoint Lists |
 | Apps & APIs | Tableau, Tableau Semantics, Salesforce, Salesforce Data Cloud, Looker, dbt Semantic Layer, Marketing Cloud Intelligence, Google Analytics 4, Esri, OData, REST API, Palantir Foundry |
 
+## Signing in to Tableau and Salesforce
+
+**Tableau Cloud:** choose Tableau, then *Sign in with Tableau*. Nothing to set up: the app signs in through Tableau's hosted MCP
+service (`https://mcp.tableau.com`) and identifies itself with `/oauth/client.json`. It needs a public https address, so on a local
+copy or for Tableau Server choose *Use an access token*. Reads published data sources and views (up to `TABLEAU_ROW_LIMIT`, 50,000 rows each).
+
+**Salesforce / Data Cloud:** choose Salesforce, then *Sign in with Salesforce*. Each org needs one External Client App, once:
+
+1. Setup → External Client App Manager → New External Client App → Enable OAuth.
+2. Callback URL: `https://<your-host>/oauth/callback`. Scopes: `api`, `refresh_token` (for Data Cloud also `cdp_query_api`).
+3. Paste its Consumer Key and Secret into the wizard, or set `SF_OAUTH_CLIENT_ID` and `SF_OAUTH_CLIENT_SECRET` on the host so they survive restarts.
+
+Username + password + security token still works where the org allows it, but Salesforce retires that login in Summer '27 and
+new orgs have it off. Tokens are encrypted in the app database, renewed automatically, and removed when the connection is deleted.
+Code: `app/oauth_connect.py`, `app/tableau_cloud.py`, `static/connect.js`.
+
 ## Salesforce (any org, no code changes)
 
 Built on `simple-salesforce`, `python-dotenv` and `pandas` (`app/salesforce.py`).

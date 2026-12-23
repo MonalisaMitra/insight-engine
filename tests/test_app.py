@@ -232,7 +232,8 @@ def test_tableau_mocked(client, monkeypatch):
     class View:
         def __init__(self, vid):
             self.id, self.name, self.csv, self.sheet_type = vid, views[vid][0], None, "worksheet"
-    wb = types.SimpleNamespace(name="Superstore Overview", project_name="Sales", views=[])
+            self.workbook_id = "w1"
+    wb = types.SimpleNamespace(id="w1", name="Superstore Overview", project_name="Sales", views=[])
 
     class Server:
         def __init__(self, url, use_server_version=True):
@@ -244,7 +245,7 @@ def test_tableau_mocked(client, monkeypatch):
         def __enter__(self): return self
         def __exit__(self, *a): return False
     monkeypatch.setattr(TSC, "Server", Server)
-    monkeypatch.setattr(TSC, "Pager", lambda ep: [] if ep == "ds" else [wb])
+    monkeypatch.setattr(TSC, "Pager", lambda ep: [] if ep == "ds" else [View("v1")] if hasattr(ep, "populate_csv") else [wb])
     cfg = {"server_url": "https://x.online.tableau.com", "site": "acme", "token_name": "n", "token_secret": "s"}
     conn, objs = wizard(client, "tableau", "Berger pulse", config=cfg)
     assert objs[0]["name"] == "Superstore Overview / By Region"

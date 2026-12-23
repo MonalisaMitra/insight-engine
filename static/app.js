@@ -865,10 +865,11 @@ async function loadConnections() {
     const ty = typeById(c.type);
     const st = c.status || {};
     const dot = st.state === "ready" ? "ok" : st.state === "error" ? "err" : "load";
+    const reauth = st.state === "error" && String((c.config_public || {}).auth_mode || "").startsWith("Sign in with");
     const tr = document.createElement("tr");
     if (multiMode && multiSel.has(c.id)) tr.classList.add("sel");
     tr.innerHTML = `<td><div class="name-cell">${iconHtml(isMulti ? "multi" : ty)}<div><b>${esc(c.name)}</b>
-        <div class="status ${dot}" title="${esc(st.message || "")}">${st.state === "ready" ? `${c.tables.length} table${c.tables.length === 1 ? "" : "s"} loaded${isMulti && st.message ? " · " + esc(st.message) : ""}` : st.state === "error" ? "Error: " + esc((st.message || "").slice(0, 80)) : "Loading…"}</div></div></div></td>
+        <div class="status ${dot}" title="${esc(st.message || "")}">${st.state === "ready" ? `${c.tables.length} table${c.tables.length === 1 ? "" : "s"} loaded${isMulti && st.message ? " · " + esc(st.message) : ""}` : st.state === "error" ? "Error: " + esc((st.message || "").slice(0, 80)) : "Loading…"}</div>${reauth ? `<button class="linkbtn edit-only" data-a="edit" type="button">Sign in again</button>` : ""}</div></div></td>
       <td>${esc(c.type_label)}</td><td class="num">${isMulti ? `${c.object_count} sources` : c.object_count}</td>
       <td class="ellipsis" title="${esc(c.created_by)}">${esc(c.created_by)}</td><td>${fmtDate(c.created_at)}</td>
       <td class="c">${multiMode ? `<input type="checkbox" class="cb" ${multiSel.has(c.id) ? "checked" : ""} ${isMulti ? "disabled" : ""}>` : `<input type="checkbox" class="switch" ${c.use_for_chat ? "checked" : ""}>`}</td>
@@ -925,10 +926,11 @@ const W = {};
 function resetWizard() {
   Object.assign(W, { step: 1, type: "salesforce", tab: "apps", config: {}, credMode: "new", copyFrom: null, uploadId: null, files: [],
     objects: [], selected: new Set(), rules: { synonyms: [], calculated: [], filters: [], directions: [], notes: "" }, columns: {}, columnsKey: null,
-    name: "", editId: null, useForChat: true, nameTouched: false });
+    name: "", editId: null, useForChat: true, nameTouched: false, account: "", reauth: false });
 }
 async function openWizard(editId = null, presetType = null) {
   resetWizard();
+  window.stopSignIn && stopSignIn();
   if (presetType) { const ty = typeById(presetType); Object.assign(W, { type: presetType, tab: ty.group || "apps" }); }
   if (editId) {
     const c = await api(`/api/connections/${editId}`);
@@ -936,11 +938,17 @@ async function openWizard(editId = null, presetType = null) {
     Object.assign(W, { editId, type: c.type, tab: ty.group, config: { ...c.config_public }, name: c.name, nameTouched: true,
       selected: new Set(c.objects.map((o) => o.name || o)), rules: { synonyms: [], calculated: [], filters: [], directions: [], notes: "", ...c.rules },
       useForChat: c.use_for_chat });
+    // saved before browser sign-in existed: show the method it really uses
+    if (ty.oauth && !W.config.auth_mode) W.config.auth_mode = c.type === "tableau" ? "Personal access token" : W.config.instance_url ? "Session ID / access token"
+      : W.config.consumer_key ? "OAuth client credentials" : "Username + password + token";
   }
   $("#wizTitle").textContent = editId ? `Edit “${W.name}”` : "Connect a data source";
   switchView("wizard");
   renderWizard();
+  if (presetType || editId) showForm();
 }
+/* On phones the form sits below the source list, so bring it into view */
+function showForm() { if (innerWidth <= 900) setTimeout(() => $("#wizForm")?.scrollIntoView({ behavior: "smooth", block: "start" }), 350); }
 function setStatus(msg, kind = "") { const s = $("#wizStatus"); s.className = "wiz-status " + kind; s.innerHTML = msg || ""; }
 
 function renderWizard() {
@@ -950,7 +958,9 @@ function renderWizard() {
     li.classList.toggle("done", n < W.step);
   });
   $("#wizBack").textContent = W.step === 1 ? "Cancel" : "Back";
-  $("#wizNext").textContent = { 1: "Test & continue", 2: "Continue", 3: "Continue", 4: W.editId ? "Save changes" : "Save & go live" }[W.step];
+  $("#wizNext").textContent = { 1: "Test & continue", 2: W.editId ? "Save changes" : "Connect", 3: "Continue", 4: W.editId ? "Save changes" : "Connect" }[W.step];
+  $("#wizNext").classList.remove("hidden");
+  $("#wizRules").classList.toggle("hidden", W.step !== 2);
   $("#wizNext").disabled = false;
   const body = $("#wizBody");
   body.oninput = body.onchange = null;
@@ -967,7 +977,7 @@ function wizStep1() {
   if (!W.nameTouched) W.name = `${ty.label} — `;
   const q = (W.search || "").toLowerCase();
   const shown = visible.filter((t) => (q ? t.label.toLowerCase().includes(q) : t.group === W.tab || (t.hidden && t.id === W.type)));
-  body.innerHTML = `<p class="lead">Pick a source and enter read-only credentials. We test the connection before you move on.</p>
+  body.innerHTML = `<p class="lead">Pick a source. Tableau and Salesforce connect with a normal sign-in. The app only reads your data.</p>
     <div class="wiz-cols">
       <div class="wiz-left">
         <div class="field-label row-between">Data source <span class="muted small">${visible.filter((t) => !t.hidden).length} connectors</span></div>
@@ -985,12 +995,13 @@ function wizStep1() {
   $$(".tabs [data-tab]", body).forEach((b) => (b.onclick = () => {
     W.tab = b.dataset.tab; W.search = "";
     const first = visible.find((t) => t.group === W.tab && !t.hidden);
-    if (typeById(W.type).group !== W.tab && first) { W.type = first.id; W.config = {}; W.uploadId = null; W.files = []; W.copyFrom = null; W.credMode = "new"; }
+    if (typeById(W.type).group !== W.tab && first) { W.type = first.id; W.config = {}; W.account = ""; W.uploadId = null; W.files = []; W.copyFrom = null; W.credMode = "new"; }
     wizStep1();
   }));
   $$(".tile", body).forEach((b) => (b.onclick = () => {
-    if (W.type !== b.dataset.type) { W.type = b.dataset.type; W.config = {}; W.uploadId = null; W.files = []; W.copyFrom = null; W.credMode = "new"; W.tab = typeById(W.type).group; }
+    if (W.type !== b.dataset.type) { W.type = b.dataset.type; W.config = {}; W.account = ""; W.uploadId = null; W.files = []; W.copyFrom = null; W.credMode = "new"; W.tab = typeById(W.type).group; }
     wizStep1();
+    showForm();
   }));
   renderForm();
 }
@@ -1000,15 +1011,21 @@ async function renderForm() {
   const box = $("#wizForm");
   const upload = ty.upload;
   const canCopy = (!upload || ty.upload_optional) && W.type !== "sql_url" && ty.fields.length > 0;
-  const saved = canCopy ? (await api("/api/connections?type=" + W.type)).connections.filter((c) => c.id !== W.editId) : [];
-  box.innerHTML = `<label class="field">Connection name<input id="connName" value="${esc(W.name)}"></label>
-    ${canCopy ? `<div class="seg2"><button type="button" data-cm="new" class="${W.credMode === "new" ? "active" : ""}">${W.editId ? "Keep / change credentials" : "Enter new credentials"}</button>
-      <button type="button" data-cm="copy" class="${W.credMode === "copy" ? "active" : ""}" ${saved.length ? "" : "disabled title='No saved connections of this type yet'"}>Copy from a saved connection</button></div>` : ""}
+  if (ty.oauth && window.renderSignIn && await renderSignIn(ty, box)) return;
+  $("#wizNext").classList.remove("hidden");
+  const saved = canCopy ? (await api("/api/connections?type=" + W.type)).connections.filter((c) => c.id !== W.editId && !String((c.config_public || {}).auth_mode || "").startsWith("Sign in with")) : [];
+  if (W.type !== ty.id || !box.isConnected) return;       // another source was picked while this one loaded
+  const swap = ty.oauth ? methodSwitch(ty) : "";
+  const isDb = ty.fields.some((f) => f.key === "host");
+  box.innerHTML = `${swap}<label class="field">Connection name<input id="connName" value="${esc(W.name)}"></label>
+    ${isDb ? `<label class="field">Have a connection string? Paste it to fill in the form<input id="connString" autocomplete="off" spellcheck="false" placeholder="Server=…;Database=…;User Id=…  or  postgresql://user@host/db"></label>` : ""}
+    ${canCopy && saved.length ? `<div class="seg2"><button type="button" data-cm="new" class="${W.credMode === "new" ? "active" : ""}">${W.editId ? "Keep / change credentials" : "Enter new credentials"}</button>
+      <button type="button" data-cm="copy" class="${W.credMode === "copy" ? "active" : ""}">Copy from a saved connection</button></div>` : ""}
     ${W.credMode === "copy" ? `<label class="field">Saved connection<select id="copySel"><option value="">Choose…</option>${saved.map((c) => `<option value="${c.id}" ${W.copyFrom === c.id ? "selected" : ""}>${esc(c.name)}</option>`).join("")}</select></label>` : ""}
     ${upload ? `<label class="drop" id="drop"><input type="file" ${upload === "folder" ? "webkitdirectory directory multiple" : `multiple accept="${upload.join(",")}"`}>
         <span>${W.files.length ? W.files.map(esc).join("<br>") : `${upload === "folder" ? "Choose a folder" : "Drop files here or click to browse"}${ty.upload_optional ? " (optional)" : ""}<br><small>${upload === "folder" ? "CSV, Excel, JSON, XML, Parquet and PDF files inside it" : upload.join(" · ")}</small>`}</span></label>
         ${W.editId && !W.files.length ? `<div class="hint">Leave empty to keep the files already uploaded.</div>` : ""}` : ""}
-    <div class="form-grid">${ty.fields.filter((f) => !f.advanced && fieldShown(f)).map(fieldHtml).join("")}</div>
+    <div class="form-grid">${ty.fields.filter((f) => !f.advanced && f.key !== "oauth_ref" && !(ty.id === "tableau" && f.key === "auth_mode") && fieldShown(f)).map((f) => fieldHtml(f.key === "auth_mode" && ty.oauth ? { ...f, options: f.options.filter((o) => !o.startsWith("Sign in with")) } : f)).join("")}</div>
     ${ty.fields.some((f) => f.advanced) ? `<details class="adv"><summary>Advanced</summary><div class="form-grid">${ty.fields.filter((f) => f.advanced && fieldShown(f)).map(fieldHtml).join("")}</div></details>` : ""}
     ${ty.hint ? `<div class="hint">${esc(ty.hint)}</div>` : ""}
     ${["mysql", "postgresql", "mssql", "rds_mysql"].includes(W.type) ? `<button type="button" class="linkbtn" id="discoverBtn">List databases on this server</button><div id="dbList" class="db-list"></div>` : ""}`;
@@ -1022,6 +1039,8 @@ async function renderForm() {
       renderForm();
     }
   };
+  if (swap) bindMethodSwitch(ty, box);
+  if ($("#connString")) $("#connString").oninput = (e) => fillFromString(e.target.value, ty);
   const drivers = new Set(ty.fields.flatMap((f) => Object.keys(f.when || {})));
   $$("[data-key]", box).forEach((inp) => (inp.oninput = inp.onchange = (ev) => {
     W.config[inp.dataset.key] = inp.type === "checkbox" ? inp.checked : inp.value;
@@ -1078,22 +1097,26 @@ function fieldHtml(f) {
 function wizStep2() {
   const body = $("#wizBody");
   const kinds = [...new Set(W.objects.map((o) => o.kind))];
-  body.innerHTML = `<p class="lead">Keep only the tables that matter. Fewer objects mean faster, sharper answers.</p>
+  body.innerHTML = `<label class="field conn-name">Connection name<input id="connName2" value="${esc(W.name)}"></label>
+    <p class="lead">${W.objects.some((o) => o.recommended) && !W.editId ? "We picked a good starting set. Change it if you like, then connect." : "Choose what to bring in, then connect."}</p>
     <div class="obj-tools"><div class="search"><span>⌕</span><input id="objSearch" placeholder="Search ${W.objects.length} objects"></div>
       ${kinds.length > 1 ? `<select id="objKind"><option value="">All kinds</option>${kinds.map((k) => `<option>${esc(k)}</option>`).join("")}</select>` : ""}
       <button type="button" class="linkbtn" id="selAll">Select all</button><button type="button" class="linkbtn" id="selNone">Clear</button>
       <span class="muted" id="selCount"></span></div>
     <div class="obj-list" id="objList"></div>`;
+  W.initial = new Set(W.selected);
   const count = () => { $("#selCount").textContent = `${W.selected.size} of ${W.objects.length} selected`; };
   const draw = () => {
     const q = ($("#objSearch").value || "").toLowerCase();
     const k = $("#objKind")?.value || "";
     const rows = W.objects.filter((o) => (!q || o.name.toLowerCase().includes(q) || (o.detail || "").toLowerCase().includes(q)) && (!k || o.kind === k));
+    rows.sort((a, b) => W.initial.has(b.name) - W.initial.has(a.name));     // the starting set stays on top
     $("#objList").innerHTML = rows.map((o) => `<label class="obj-row ${W.selected.has(o.name) ? "sel" : ""}"><input type="checkbox" data-n="${esc(o.name)}" ${W.selected.has(o.name) ? "checked" : ""}>
       <span class="obj-name">${esc(o.name)}</span><span class="kind">${esc(o.kind)}</span><span class="muted small">${esc(o.detail || "")}</span></label>`).join("") || `<div class="empty">Nothing matches.</div>`;
     $$("#objList input").forEach((i) => (i.onchange = () => { i.checked ? W.selected.add(i.dataset.n) : W.selected.delete(i.dataset.n); i.closest(".obj-row").classList.toggle("sel", i.checked); count(); }));
     count();
   };
+  $("#connName2").oninput = (e) => { W.name = e.target.value; W.nameTouched = true; };
   $("#objSearch").oninput = draw;
   if ($("#objKind")) $("#objKind").onchange = draw;
   $("#selAll").onclick = () => { W.objects.forEach((o) => W.selected.add(o.name)); draw(); };
@@ -1184,17 +1207,17 @@ $("#wizNext").onclick = async () => {
       if (!W.objects.length) throw new Error("Connected, but no tables or views were found.");
       const names = new Set(W.objects.map((o) => o.name));
       W.selected = new Set([...W.selected].filter((s) => names.has(s)));
+      if (!W.selected.size) W.objects.filter((o) => o.recommended).forEach((o) => W.selected.add(o.name));
       if (!W.selected.size && W.objects.length <= 12) W.objects.forEach((o) => W.selected.add(o.name));
-      if (/—\s*$/.test(W.name) && W.config.database) W.name = `${ty.label} — ${W.config.database}`;
+      const label = (r.info || {}).org_name || (r.info || {}).site || W.config.database;
+      if (/—\s*$/.test(W.name)) W.name = label ? `${ty.label} — ${label}` : ty.label;
       toast(`Connected${r.info && r.info.server_version ? ` to ${esc(r.info.dialect)} ${esc(r.info.server_version)}` : ""} · ${r.objects.length} objects found.`);
       W.step = 2;
-    } else if (W.step === 2) {
-      if (!W.selected.size) throw new Error("Select at least one object.");
-      W.step = 3;
     } else if (W.step === 3) {
       W.step = 4;
     } else {
-      setStatus(`<span class="spinner"></span> Saving and loading data…`);
+      if (!W.selected.size) throw new Error("Select at least one object.");
+      setStatus(`<span class="spinner"></span> Connecting and loading ${W.selected.size} object${W.selected.size === 1 ? "" : "s"}…`);
       const objs = W.objects.filter((o) => W.selected.has(o.name)).map((o) => ({ name: o.name, kind: o.kind, ...(o.ref ? { ref: o.ref } : {}) }));
       const r = await post("/api/connections", { id: W.editId, name: W.name.trim().replace(/—\s*$/, "").trim() || typeById(W.type).label, type: W.type,
         config: W.config, upload_id: W.uploadId, copy_from: W.copyFrom, connection_id: W.editId, objects: objs, rules: W.rules, use_for_chat: W.useForChat });
@@ -1212,6 +1235,11 @@ $("#wizNext").onclick = async () => {
   }
 };
 
+$("#wizRules").onclick = () => {
+  if (!W.selected.size) { setStatus("Select at least one object.", "err"); return; }
+  W.step = 3; renderWizard();
+};
+
 /* ================================================================ connector dock (right side) */
 async function renderDock() {
   const list = $("#dockList");
@@ -1219,6 +1247,7 @@ async function renderDock() {
   let counts = {};
   try {
     const { connections } = await api("/api/connections");
+    window.renderQuickConnect && renderQuickConnect(connections);
     connections.forEach((c) => { if (c.kind !== "multi") counts[c.type] = (counts[c.type] || 0) + 1; });
   } catch {}
   list.innerHTML = sourceTypes.filter((t) => !t.hidden).map((t, i) => `
@@ -1248,6 +1277,7 @@ async function refreshModel() {
   sourceTypes = types;
   $("#connType").innerHTML = `<option value="">All source types</option>` + types.filter((t) => !t.hidden).map((t) => `<option value="${t.id}">${esc(t.label)}</option>`).join("") + `<option value="multi">Combined sources</option>`;
   renderDock();
+  window.resumeSignIn && resumeSignIn();
   askProfile();
   refreshModel();
   initAi();

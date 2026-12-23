@@ -3,7 +3,7 @@
 Built on:  pip install simple-salesforce python-dotenv pandas
 
 How it adapts to any org
-  * Sign-in: username + password + security token, OAuth client-credentials (Connected App),
+  * Sign-in: in the browser ("Sign in with Salesforce", see oauth_connect.py), or username + password + security token, OAuth client-credentials (Connected App),
     JWT bearer (Connected App + certificate), or an existing session / access token.
     Credentials come from the Connection Wizard or from a .env file (see .env.example).
   * Discovery: every queryable standard and custom object is found with describe() — nothing is hard-coded.
@@ -37,11 +37,12 @@ except ImportError:  # pragma: no cover
 
 ROW_LIMIT = int(os.environ.get("IE_ROW_LIMIT", 200_000))
 BULK_THRESHOLD = int(os.environ.get("SF_BULK_THRESHOLD", 25_000))
-AUTH_MODES = ["Username + password + token", "OAuth client credentials", "JWT bearer (certificate)",
+AUTH_MODES = ["Sign in with Salesforce", "Username + password + token", "OAuth client credentials", "JWT bearer (certificate)",
               "Session ID / access token", "Use server .env settings"]
 
 COMMON = ["Opportunity", "Account", "Lead", "Case", "Contact", "Campaign", "OpportunityLineItem", "Order", "OrderItem",
           "Product2", "Quote", "Contract", "Task", "Event", "User", "Asset", "Pricebook2", "PricebookEntry", "CampaignMember"]
+RECOMMENDED = {"Opportunity", "Account", "Lead", "Case", "Campaign", "Order"}     # preselected in the wizard when they hold records
 SKIP = re.compile(r"(History|Share|Feed|ChangeEvent|__Tag|__mdt|__x|__e|__b|__hd|__dlm|__dll|__chn|Event$|EventStore|"
                   r"Relation$|Status$|Permission|Setup|Apex|Auth|Login|Metadata|Package|Component|Definition|Settings|"
                   r"Template$|Token|^Fsl|^Lightning|^Platform|^Process|^Flow|^Data[A-Z]|^Content|^Event[A-Z])")
@@ -91,6 +92,8 @@ def _domain(d: str | None) -> str:
 
 def _mode(c: dict) -> str:
     m = c.get("auth_mode") or ""
+    if m.startswith("Sign in"):
+        return "browser"
     if m.startswith("Use server"):
         return "env"
     if m.startswith("OAuth") or (not m and c.get("consumer_key") and c.get("consumer_secret") and not c.get("username")):
@@ -116,7 +119,14 @@ def connect(c: dict | None = None):
     kw = {"domain": _domain(c.get("domain"))}
     if c.get("api_version"):
         kw["version"] = str(c["api_version"]).lstrip("v")
-    if mode == "session":
+    if mode == "browser":
+        from . import oauth_connect
+        t = oauth_connect.access(c.get("oauth_ref"), "salesforce")
+        sf = Salesforce(instance_url=t["instance_url"], session_id=t["access_token"], **{k: v for k, v in kw.items() if k == "version"})
+        if sf.session.get(f"{t['instance_url']}/services/data/v{sf.sf_version}/limits", headers=sf.headers, timeout=30).status_code == 401:
+            t = oauth_connect.access(c.get("oauth_ref"), "salesforce", force=True)      # the org ended the session early
+            sf = Salesforce(instance_url=t["instance_url"], session_id=t["access_token"], **{k: v for k, v in kw.items() if k == "version"})
+    elif mode == "session":
         sf = Salesforce(instance_url=c["instance_url"].rstrip("/"), session_id=c["access_token"], **{k: v for k, v in kw.items() if k == "version"})
     elif mode == "client_credentials":
         if kw["domain"] in ("login", "test"):
@@ -128,10 +138,23 @@ def connect(c: dict | None = None):
     else:
         if not c.get("username") or not c.get("password"):
             raise ValueError("Please fill in: Username, Password (and Security token unless your IP is trusted)")
-        sf = Salesforce(username=c["username"], password=c["password"], security_token=c.get("security_token") or "", **kw)
+        try:
+            sf = Salesforce(username=c["username"], password=c["password"], security_token=c.get("security_token") or "", **kw)
+        except Exception as e:  # noqa: BLE001
+            raise ValueError(_login_help(e)) from None
     if not c.get("api_version"):
         _use_latest_api(sf)
     return sf
+
+
+def _login_help(e: Exception) -> str:
+    msg = str(getattr(e, "message", None) or e)
+    if re.search(r"soap api login|login\(\)|INVALID_OPERATION", msg, re.I):
+        return "This org has switched off username and password sign-in for apps. Use Sign in with Salesforce instead."
+    if "INVALID_LOGIN" in msg or "Invalid username" in msg:
+        return ("Salesforce rejected the username, password or security token. Many orgs no longer allow this method, "
+                "so Sign in with Salesforce is the better choice.")
+    return msg[:300]
 
 
 def _use_latest_api(sf):
@@ -183,7 +206,8 @@ def list_objects(c: dict) -> tuple[list[dict], dict]:
     for o in objs:
         n = counts.get(o["name"])
         out.append({"name": o["name"], "kind": "custom object" if o.get("custom") else "object",
-                    "detail": o["label"] + (f" · {n:,} records" if n is not None else ""), "rows": n})
+                    "detail": o["label"] + (f" · {n:,} records" if n is not None else ""), "rows": n,
+                    **({"recommended": True} if o["name"] in RECOMMENDED and n != 0 else {})})
     return out, org_info(sf)
 
 

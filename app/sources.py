@@ -33,8 +33,10 @@ def _port(p):
 
 
 SF_FIELDS = [
-    {"key": "auth_mode", "label": "Sign-in method", "default": "Username + password + token",
-     "options": ["Username + password + token", "OAuth client credentials", "JWT bearer (certificate)", "Session ID / access token", "Use server .env settings"]},
+    {"key": "auth_mode", "label": "Method", "default": "Sign in with Salesforce",
+     "options": ["Sign in with Salesforce", "OAuth client credentials", "JWT bearer (certificate)", "Session ID / access token",
+                 "Username + password + token", "Use server .env settings"]},
+    {"key": "oauth_ref", "label": "Salesforce sign-in", "secret": True, "required": True, "when": {"auth_mode": ["Sign in with Salesforce"]}},
     {"key": "domain", "label": "Login domain", "default": "login", "placeholder": "login · test · acme.my · https://acme.my.salesforce.com",
      "when": {"auth_mode": ["Username + password + token", "OAuth client credentials", "JWT bearer (certificate)"]}},
     {"key": "username", "label": "Username", "placeholder": "you@company.com", "half": True,
@@ -52,6 +54,9 @@ SF_FIELDS = [
     {"key": "column_names", "label": "Column names", "default": "Field labels", "options": ["Field labels", "API names"], "advanced": True},
     {"key": "api_version", "label": "API version (blank = newest)", "placeholder": "62.0", "advanced": True},
 ]
+
+_TB_OAUTH = {"auth_mode": ["Sign in with Tableau Cloud"]}
+_TB_PAT = {"auth_mode": ["Personal access token"]}
 
 SOURCE_TYPES: dict[str, dict] = {
     # ---------------------------------------------------------------- databases
@@ -100,15 +105,18 @@ SOURCE_TYPES: dict[str, dict] = {
             "fields": [{"key": "url", "label": "URL", "placeholder": "https://…/export?format=csv", "required": True},
                        {"key": "auth", "label": "Authorization header (optional)", "type": "password", "secret": True}]},
     # ---------------------------------------------------------------- MCP / apps
-    "tableau": {"label": "Tableau", "group": "mcp", "icon": "tableau",
-                "fields": [{"key": "server_url", "label": "Server URL (or paste any URL from your Tableau site)", "placeholder": "https://prod-apsoutheast-b.online.tableau.com/#/site/mycompany/home", "required": True},
-                           {"key": "site", "label": "Site content URL (no spaces)", "placeholder": "mycompany", "half": True},
-                           {"key": "project", "label": "Project (optional)", "half": True},
-                           {"key": "token_name", "label": "PAT name", "required": True, "half": True},
-                           {"key": "token_secret", "label": "PAT secret", "type": "password", "secret": True, "required": True, "half": True}],
-                "hint": "Site content URL is the part after /site/ in your browser's address bar (not the display name). "
-                        "Use a dedicated PAT for Data Insights — a PAT signed in elsewhere at the same time gets logged out. "
-                        "Views (worksheets & dashboards) and published data sources appear as objects in the next step."},
+    "tableau": {"label": "Tableau", "group": "mcp", "icon": "tableau", "oauth": "tableau",
+                "fields": [{"key": "auth_mode", "label": "Method", "default": "Sign in with Tableau Cloud",
+                            "options": ["Sign in with Tableau Cloud", "Personal access token"]},
+                           {"key": "oauth_ref", "label": "Tableau sign-in", "secret": True, "required": True, "when": _TB_OAUTH},
+                           {"key": "server_url", "label": "Tableau address (copy it from your browser while Tableau is open)",
+                            "placeholder": "https://prod-apsoutheast-b.online.tableau.com/#/site/mycompany/home", "required": True, "when": _TB_PAT},
+                           {"key": "token_name", "label": "Token name", "required": True, "half": True, "when": _TB_PAT},
+                           {"key": "token_secret", "label": "Token secret", "type": "password", "secret": True, "required": True, "half": True, "when": _TB_PAT},
+                           {"key": "site", "label": "Site (only if the address has no /site/ part)", "placeholder": "mycompany", "advanced": True, "when": _TB_PAT},
+                           {"key": "project", "label": "Only this project (optional)", "advanced": True, "when": _TB_PAT}],
+                "hint": "Needed for Tableau Server, or if you prefer a token. In Tableau: your avatar, My Account Settings, "
+                        "Personal Access Tokens, Create. Make one just for Data Insights, because using the same token in two places signs one of them out."},
     "powerbi": {"label": "Power BI", "group": "apps", "icon": "powerbi",
                 "fields": [{"key": "auth_mode", "label": "Sign-in method", "default": "Service principal",
                             "options": ["Service principal", "Access token"]},
@@ -123,7 +131,7 @@ SOURCE_TYPES: dict[str, dict] = {
                 "hint": "Reads semantic models (datasets) with DAX through the Power BI REST API. Use a Microsoft Entra app, "
                         "allow service principals in the Power BI admin portal, and add the app to the workspace as a Member "
                         "or Viewer with Build permission. Each table becomes an object you can pick."},
-    "salesforce": {"label": "Salesforce", "group": "mcp", "icon": "salesforce", "fields": SF_FIELDS,
+    "salesforce": {"label": "Salesforce", "group": "mcp", "icon": "salesforce", "oauth": "salesforce", "fields": SF_FIELDS,
                    "hint": "Works with any org: every queryable standard and custom object is discovered automatically, "
                            "lookups become readable names, and columns use your org's field labels."},
 }
@@ -477,26 +485,33 @@ def _tableau_sign_in(c):
     return server
 
 
+def _tableau_browser(c) -> bool:
+    return str(c.get("auth_mode") or "").startswith("Sign in")
+
+
 def _tableau_objects(c):
     import tableauserverclient as TSC
+
+    from .tableau_cloud import recommend, unique_names
+    missing = [lbl for k, lbl in (("server_url", "Tableau address"), ("token_name", "Token name"), ("token_secret", "Token secret")) if not c.get(k)]
+    if missing:
+        raise ValueError("Please fill in: " + ", ".join(missing))
     server = _tableau_sign_in(c)
-    out = []
+    out, want = [], (c.get("project") or "").strip().lower()
     with _signed(server):
-        for wb in TSC.Pager(server.workbooks):
-            if c.get("project") and (wb.project_name or "").lower() != c["project"].lower():
+        books = {wb.id: wb for wb in TSC.Pager(server.workbooks)}
+        for v in TSC.Pager(server.views):                 # one paged list instead of one call per workbook
+            wb = books.get(v.workbook_id)
+            project = (wb.project_name if wb else "") or ""
+            if want and project.lower() != want:
                 continue
-            server.workbooks.populate_views(wb)
-            for v in wb.views:
-                out.append({"name": f"{wb.name} / {v.name}", "kind": getattr(v, "sheet_type", None) or "view",
-                            "detail": wb.project_name or "", "ref": {"view_id": v.id}})
-            if len(out) > 500:
+            out.append({"name": f"{wb.name} / {v.name}" if wb else v.name, "kind": getattr(v, "sheet_type", None) or "view",
+                        "detail": project, "ref": {"view_id": v.id}})
+            if len(out) >= 2000:
                 break
-        for ds in TSC.Pager(server.datasources):
-            if c.get("project") and (ds.project_name or "").lower() != c["project"].lower():
-                continue
-            out.append({"name": f"{ds.name} (data source)", "kind": "datasource", "detail": ds.project_name or "",
-                        "ref": {"datasource_id": ds.id}})
-    return out
+        sources_ = [{"name": f"{ds.name} (data source)", "kind": "datasource", "detail": ds.project_name or "", "ref": {"datasource_id": ds.id}}
+                    for ds in TSC.Pager(server.datasources) if not want or (ds.project_name or "").lower() == want]
+    return recommend(unique_names(sources_ + out))
 
 
 class _signed:
@@ -537,7 +552,8 @@ def _tableau_load(c, objects):
                         "query": {"fields": [{"fieldCaption": f} for f in fields if f]},
                         "options": {"returnFormat": "OBJECTS", "disaggregate": False}})
                     q.raise_for_status()
-                    frames.append((name, pd.DataFrame(q.json().get("data", [])).head(ROW_LIMIT), "Published data sources", "datasource"))
+                    from .tableau_cloud import tidy
+                    frames.append((name, tidy(pd.DataFrame(q.json().get("data", []))).head(ROW_LIMIT), "Published data sources", "datasource"))
             except Exception as e:  # noqa: BLE001
                 warns.append(f"'{name}' skipped: {e}")
     return frames, warns
@@ -571,9 +587,16 @@ def list_objects(type_: str, c: dict, files: list) -> tuple[list[dict], dict]:
     def shown(f):
         w = f.get("when") or {}
         return all((c.get(k) or next((x.get("default") for x in SOURCE_TYPES[type_]["fields"] if x["key"] == k), None)) in v for k, v in w.items())
+    if SOURCE_TYPES[type_].get("oauth") and not c.get("auth_mode") and not c.get("oauth_ref"):
+        c, given = {**c, "auth_mode": "Personal access token" if type_ == "tableau" else "-"}, c     # saved before browser sign-in existed
+    else:
+        given = c
+    if c.get("auth_mode") in ("Sign in with Tableau Cloud", "Sign in with Salesforce") and not c.get("oauth_ref"):
+        raise ValueError(f"Please choose {c['auth_mode']} first.")
     missing = [f["label"] for f in SOURCE_TYPES[type_]["fields"] if f.get("required") and shown(f) and not str(c.get(f["key"]) or "").strip()]
     if missing:
         raise ValueError("Please fill in: " + ", ".join(missing))
+    c = given
     if type_ in DB_TYPES:
         return _db_objects(type_, c, files)
     if type_ in EXTRA_TYPES:
@@ -591,7 +614,10 @@ def list_objects(type_: str, c: dict, files: list) -> tuple[list[dict], dict]:
                 raise ValueError("No tables could be read from the uploaded file(s). " + " ".join(warns))
         return [{"name": n, "kind": k, "detail": f"{len(df):,} rows · {df.shape[1]} columns"} for n, df, _, k in frames], {}
     if type_ == "tableau":
-        return _tableau_objects(c), {}
+        if _tableau_browser(c):
+            from . import tableau_cloud
+            return tableau_cloud.list_objects(c)
+        return _tableau_objects(c), {"site": _tableau_target(c)[1]}
     if type_ == "powerbi":
         from . import powerbi
         return powerbi.list_objects(c)
@@ -613,6 +639,9 @@ def load(type_: str, c: dict, objects: list, files: list, limit: int | None = No
         frames, warns = _web_frames(c) if type_ == "web" else _file_frames(files)
         return [f for f in frames if f[0] in names], warns
     if type_ == "tableau":
+        if _tableau_browser(c):
+            from . import tableau_cloud
+            return tableau_cloud.load(c, objects, limit)
         return _tableau_load(c, objects)
     if type_ == "powerbi":
         from . import powerbi

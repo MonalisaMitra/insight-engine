@@ -1062,6 +1062,7 @@ FAMILY = {
 def finalize_types():
     """Alias entries ("deprecated" duplicates) inherit fields from their implementation."""
     for k in ("sf_data_cloud", "tableau_semantics"):
+        EXTRA_TYPES[k]["oauth"] = "salesforce"
         EXTRA_TYPES[k]["fields"] = _sf_fields() + [f for f in EXTRA_TYPES[k]["fields"] if f["key"] == "api_version"]
     for k, v in EXTRA_TYPES.items():
         if v.get("fields") is None:

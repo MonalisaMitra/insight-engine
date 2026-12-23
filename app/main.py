@@ -19,7 +19,7 @@ from fastapi.responses import HTMLResponse, FileResponse, JSONResponse, Streamin
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import i18n, agent, auth, connmgr, llm, scheduler, sources, store
+from . import i18n, agent, auth, connmgr, llm, oauth_connect, scheduler, sources, store
 from .analytics import predict, pulse
 from .analytics.common import Result, apply_filters, chart_caption, period_label, polarity_of
 from .analytics.engine import run
@@ -142,14 +142,14 @@ def _asset_version() -> str:
 
 def _versioned(name: str) -> HTMLResponse:
     html = open(os.path.join(STATIC, name), encoding="utf-8").read()
-    for a in ("style.css", "render.js", "app.js", "agent.js", "predict.js", "admin.js", "motion.js"):
+    for a in ("style.css", "render.js", "app.js", "connect.js", "agent.js", "predict.js", "admin.js", "motion.js"):
         html = html.replace(f"/static/{a}\"", f"/static/{a}?v={_asset_version()}\"")
     return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
 
 
 # ================================================================== access gate
 PUBLIC_API = ("/api/auth/", "/api/health")
-EDITOR_WRITES = ("/api/connections", "/api/wizard/", "/api/schedules", "/api/model")
+EDITOR_WRITES = ("/api/connections", "/api/wizard/", "/api/oauth/", "/api/schedules", "/api/model")
 CONN_PATH = re.compile(r"^/api/connections/([^/]+)")
 
 
@@ -235,6 +235,82 @@ def health():
             "store": store.engine.dialect.name, "smtp": scheduler.smtp_configured(), "ai": llm.status()}
 
 
+# ================================================================== browser sign-in for connectors
+def _base(request: Request) -> str:
+    """This app's own address as the browser sees it (Render terminates https in front of us)."""
+    https = request.headers.get("x-forwarded-proto") == "https" or request.url.scheme == "https"
+    return f"{'https' if https else 'http'}://{request.headers.get('host') or request.url.netloc}"
+
+
+@app.get("/oauth/client.json")
+def oauth_client_document(request: Request):
+    return JSONResponse(oauth_connect.client_document(_base(request)), headers={"Cache-Control": "public, max-age=300", "Vary": "Host"})
+
+
+@app.get("/api/oauth/salesforce")
+def oauth_salesforce_status(request: Request, domain: str = "login"):
+    """Is 'Sign in with Salesforce' ready for this address, and what does the one-time setup need?"""
+    out = {"callback_url": f"{_base(request)}/oauth/callback", "can_setup": auth.can("admin")}
+    try:
+        host = oauth_connect.sf_host(domain)
+    except ValueError as e:
+        return {**out, "ready": False, "error": str(e)}
+    return {**out, "ready": oauth_connect.sf_app(host) is not None, "host": host}
+
+
+class SfAppReq(BaseModel):
+    domain: str = "login"
+    client_id: str
+    client_secret: str = ""
+
+
+@app.post("/api/oauth/salesforce/app")
+def oauth_salesforce_app(r: SfAppReq):
+    try:
+        host = oauth_connect.sf_host(r.domain)
+        oauth_connect.save_sf_app(host, r.client_id, r.client_secret)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    auth.log_event("connector.setup", f"salesforce {host}")
+    return {"ok": True}
+
+
+class OAuthStart(BaseModel):
+    domain: str | None = None
+    popup: bool = True
+
+
+@app.post("/api/oauth/{provider}/start")
+def oauth_start(provider: str, r: OAuthStart, request: Request):
+    base = _base(request)
+    try:
+        url, cookie = oauth_connect.start(provider, base, r.domain, r.popup)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    resp = JSONResponse({"url": url})
+    resp.set_cookie(oauth_connect.COOKIE, cookie, max_age=oauth_connect.START_TTL, httponly=True, samesite="lax",
+                    secure=base.startswith("https://"), path="/oauth")
+    return resp
+
+
+@app.get("/oauth/callback")
+def oauth_callback(request: Request):
+    cookie = request.cookies.get(oauth_connect.COOKIE)
+    try:
+        if not auth.can("editor"):
+            raise oauth_connect.SignInError("Sign in to Data Insights as an editor first, then try again.")
+        res = oauth_connect.finish(cookie, dict(request.query_params))
+        auth.log_event("connector.signed_in", res["provider"])
+    except ValueError as e:
+        res = {"error": str(e), "popup": (store.decrypt(cookie) if cookie else {}).get("popup", True)}
+    except Exception:  # noqa: BLE001
+        log.warning("sign-in callback failed: %s", traceback.format_exc())
+        res = {"error": "Something went wrong while signing in. Please try again."}
+    resp = HTMLResponse(oauth_connect.callback_page(res), headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
+    resp.delete_cookie(oauth_connect.COOKIE, path="/oauth")
+    return resp
+
+
 # ================================================================== data connection wizard
 @app.get("/api/source-types")
 def source_types():
@@ -266,6 +342,11 @@ class WizardReq(BaseModel):
 def _resolve(r: WizardReq) -> tuple[dict, list]:
     """Merge secrets from the saved connection being copied/edited; collect files."""
     cfg = {k: v for k, v in (r.config or {}).items() if v not in (None, "")}
+    if cfg.get("oauth_ref"):
+        try:
+            oauth_connect.check_ref(cfg["oauth_ref"])
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from e
     for ref in (r.copy_from, r.connection_id):
         if ref:
             saved = store.get_connection(ref, with_config=True)
@@ -423,8 +504,11 @@ def delete_connection(cid: str):
             else:
                 store.save_connection({**store.get_connection(c["id"], with_config=True), "members": members})
                 connmgr.load_connection(store.get_connection(c["id"], with_config=True))
+    gone = store.get_connection(cid, with_config=True)
     store.delete_connection(cid)
     connmgr.unload(cid)
+    if gone:
+        oauth_connect.forget(gone["config"].get("oauth_ref"))
     return {"ok": True}
 
 

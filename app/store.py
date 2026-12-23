@@ -125,7 +125,7 @@ def conn_row_to_dict(r, with_config=False) -> dict:
     return out
 
 
-SECRET_FIELDS = {"password", "token_secret", "client_secret", "security_token", "access_token", "auth"}
+SECRET_FIELDS = {"password", "token_secret", "client_secret", "security_token", "access_token", "auth", "oauth_ref"}
 
 
 def save_connection(d: dict) -> dict:

@@ -1052,3 +1052,39 @@ body:not(.can-edit) .app { grid-template-columns: var(--rail) minmax(0, 1fr); }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .001ms !important; animation-iteration-count: 1 !important; transition-duration: .001ms !important; scroll-behavior: auto !important; }
 }
+
+/* ---------------- easy connect: sign-in panel, setup steps, quick-connect cards */
+.signin { display: flex; flex-direction: column; gap: 14px; }
+.signin .field-label { margin: 0; }
+.signin-btn { justify-content: center; padding: 13px 18px; font-size: 15.5px; border-radius: var(--r-m); gap: 10px; }
+.signin-logo { width: 26px; height: 26px; border-radius: 7px; background: #fff; display: grid; place-items: center; padding: 4px; }
+.signin-logo img { width: 100%; height: 100%; object-fit: contain; }
+.signin-note { margin: 0; line-height: 1.5; }
+.env-pick { display: grid; grid-template-columns: repeat(3, 1fr); border: 1px solid var(--border-strong); border-radius: var(--r-s); overflow: hidden; }
+.env-pick button { border: none; background: var(--surface); padding: 10px 6px; font-size: 14px; }
+.env-pick button + button { border-left: 1px solid var(--border-strong); }
+.env-pick button:hover { background: var(--hover-bg); }
+.env-pick button.active { background: var(--accent-soft); font-weight: 600; }
+.signed { display: flex; gap: 12px; align-items: center; padding: 14px; border: 1px solid var(--accent-line); background: var(--accent-soft); border-radius: var(--r-m); }
+.signed .tick { width: 28px; height: 28px; border-radius: 50%; background: var(--good); color: #fff; display: grid; place-items: center; font-weight: 700; flex: none; }
+.signin > .linkbtn { align-self: flex-start; }
+.setup { border: 1px solid var(--border); border-radius: var(--r-m); padding: 16px; display: flex; flex-direction: column; gap: 12px; background: var(--surface-2); }
+.setup p { margin: 0; }
+.setup .steps { margin: 0; padding-left: 20px; display: flex; flex-direction: column; gap: 10px; font-size: 14px; line-height: 1.5; }
+.copy-row { display: flex; gap: 8px; align-items: center; margin-top: 6px; }
+.copy-row code { flex: 1; min-width: 0; overflow-wrap: anywhere; background: var(--surface); border: 1px solid var(--border); padding: 6px 8px; }
+.hint.warn { background: var(--signal-soft); border: 1px solid var(--summary-border); border-radius: var(--r-s); padding: 10px 12px; color: var(--text); }
+.hint.err { color: var(--bad); }
+.conn-name { max-width: 420px; margin-bottom: 16px; }
+.quick-connect { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; margin-bottom: 18px; }
+.quick-connect:empty { display: none; }
+.qc-card { display: flex; align-items: center; gap: 14px; padding: 14px 16px; text-align: left; border: 1px solid var(--border); background: var(--surface); border-radius: var(--r-m); transition: border-color .12s, background .12s; }
+.qc-card:hover { border-color: var(--accent-line); background: var(--hover-bg); }
+.qc-card b { display: block; font-size: 15px; }
+.qc-card small { color: var(--text-2); font-size: 13px; }
+.qc-go { margin-left: auto; color: var(--accent); font-size: 18px; }
+.oauth-done { display: grid; place-items: center; min-height: 100vh; padding: 20px; }
+.oauth-card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-l); padding: 32px; max-width: 420px; text-align: center; }
+.oauth-card h1 { margin: 0 0 8px; font-size: 24px; font-family: var(--f-display); }
+.setup .field input, .signin .field input { width: 100%; }
+#wizForm { scroll-margin-top: 16px; }
