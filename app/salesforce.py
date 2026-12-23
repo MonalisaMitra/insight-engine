@@ -21,6 +21,7 @@ Command line (uses .env):
 from __future__ import annotations
 
 import io
+import logging
 import os
 import re
 from urllib.parse import urlparse
@@ -35,6 +36,7 @@ try:  # python-dotenv: load .env from the project root (and the working director
 except ImportError:  # pragma: no cover
     pass
 
+log = logging.getLogger("insight-engine")
 ROW_LIMIT = int(os.environ.get("IE_ROW_LIMIT", 200_000))
 BULK_THRESHOLD = int(os.environ.get("SF_BULK_THRESHOLD", 25_000))
 AUTH_MODES = ["Sign in with Salesforce", "Username + password + token", "OAuth client credentials", "JWT bearer (certificate)",
@@ -49,6 +51,9 @@ SKIP = re.compile(r"(History|Share|Feed|ChangeEvent|__Tag|__mdt|__x|__e|__b|__hd
 SYSTEM_FIELDS = {"IsDeleted", "SystemModstamp", "LastViewedDate", "LastReferencedDate", "LastActivityDate", "PhotoUrl",
                  "Jigsaw", "JigsawCompanyId", "JigsawContactId", "CleanStatus", "MasterRecordId", "ConnectionReceivedId",
                  "ConnectionSentId", "LastModifiedById", "EmailBouncedReason", "EmailBouncedDate", "IsPriceEnabled"}
+# lookups to these objects show another field, because they have no "Name"
+NAME_FIELDS = {"Case": "CaseNumber", "Contract": "ContractNumber", "Solution": "SolutionName", "Task": "Subject", "Event": "Subject",
+               "WorkOrder": "WorkOrderNumber", "WorkOrderLineItem": "LineItemNumber", "ServiceAppointment": "AppointmentNumber", "Idea": "Title"}
 SKIP_TYPES = {"address", "location", "base64", "encryptedstring", "complexvalue", "anyType"}
 NUMBER_TYPES = {"currency", "double", "percent", "int", "long"}
 DATE_TYPES = {"date", "datetime"}
@@ -222,9 +227,11 @@ def _plan(sf, name: str, friendly: bool) -> tuple[str, list[tuple[str, str, str]
             continue
         if ft == "reference":
             rel = f.get("relationshipName")
+            target = (f.get("referenceTo") or [""])
+            name_field = NAME_FIELDS.get(target[0], "Name") if len(target) == 1 else "Name"
             if rel and rels < 35 and fn not in ("LastModifiedById",):
                 base = re.sub(r"\s*ID$", "", f["label"], flags=re.I) or rel
-                cols.append((f"{rel}.Name", f"{base} Name" if friendly else f"{rel}.Name", "string"))
+                cols.append((f"{rel}.{name_field}", f"{base} Name" if friendly else f"{rel}.{name_field}", "string"))
                 rels += 1
             if fn != "Id":
                 continue
@@ -252,6 +259,61 @@ def _flatten(rec: dict, prefix="") -> dict:
     return out
 
 
+def _reason(e: Exception) -> str:
+    """Salesforce's own explanation, without the long request address in front of it."""
+    c = getattr(e, "content", None)
+    if isinstance(c, list) and c and isinstance(c[0], dict):
+        return f"{c[0].get('errorCode', '')}: {c[0].get('message', '')}".strip(": ")
+    return str(e)
+
+
+def _bad_column(e: Exception, soql: str, paths: list[str]) -> str | None:
+    """Which selected column did Salesforce refuse? It gives a position in the query and usually a name."""
+    msg = _reason(e)
+    m = re.search(r"Row:1:Column:(\d+)", msg)
+    if m:
+        at, pos = int(m.group(1)) - 1, len("SELECT ")
+        for p in paths:
+            if pos <= at < pos + len(p):
+                return p
+            pos += len(p) + 2
+    for name in re.findall(r"'([\w.]+)'", msg):
+        for p in paths:
+            if p.lower() == name.lower() or p.split(".")[0].lower() == name.lower():
+                return p
+    return None
+
+
+def _read(sf, name: str, cols: list, limit: int, total: int | None) -> tuple[pd.DataFrame, list]:
+    """Reads the object, leaving out any column this org or user can't query instead of giving up on the whole object."""
+    first = None
+    simpler = [lambda cs: [c for c in cs if "." not in c[0]], lambda cs: cs[:60], lambda cs: [c for c in cs if c[0] in ("Id", "Name")]]
+    for _ in range(60):
+        soql = f"SELECT {', '.join(p for p, _, _ in cols)} FROM {name}"
+        try:
+            if total and total > BULK_THRESHOLD and os.environ.get("SF_USE_BULK", "1") != "0":
+                try:
+                    return _bulk(sf, name, soql, limit), cols
+                except Exception:  # noqa: BLE001 — Bulk API not enabled for this user/object: fall back to REST
+                    pass
+            return _rest(sf, soql + (f" LIMIT {limit}" if total is None or total > limit else ""), limit), cols
+        except Exception as e:  # noqa: BLE001
+            first = first or e
+            if getattr(e, "status", 400) not in (400, 414, 431):
+                raise
+            bad = _bad_column(e, soql, [p for p, _, _ in cols])
+            fewer = [c for c in cols if c[0] != bad] if bad else None
+            while not fewer and simpler:
+                fewer = simpler.pop(0)(cols)
+                if len(fewer) == len(cols):
+                    fewer = None
+            if not fewer:
+                raise first from None
+            log.info("Salesforce %s: retrying without %s (%s)", name, bad or f"{len(cols) - len(fewer)} columns", _reason(e)[-160:].replace("\n", " "))
+            cols = fewer
+    raise first
+
+
 def _rest(sf, soql: str, limit: int) -> pd.DataFrame:
     rows = []
     for rec in sf.query_all_iter(soql):
@@ -273,20 +335,13 @@ def _bulk(sf, name: str, soql: str, limit: int) -> pd.DataFrame:
 def read_object(sf, name: str, limit: int | None = None, friendly: bool = True) -> tuple[pd.DataFrame, dict]:
     """Reads one object; returns (dataframe, synonyms {term: column})."""
     limit = int(limit or ROW_LIMIT)
-    soql, cols = _plan(sf, name, friendly)
+    _, cols = _plan(sf, name, friendly)
     total = None
     try:
         total = sf.query(f"SELECT COUNT() FROM {name}")["totalSize"]
     except Exception:  # noqa: BLE001 — COUNT() not supported on some objects
         pass
-    df = None
-    if total and total > BULK_THRESHOLD and os.environ.get("SF_USE_BULK", "1") != "0":
-        try:
-            df = _bulk(sf, name, soql, limit)
-        except Exception:  # noqa: BLE001 — Bulk API not enabled for this user/object: fall back to REST
-            df = None
-    if df is None:
-        df = _rest(sf, soql + f" LIMIT {limit}", limit)
+    df, cols = _read(sf, name, cols, limit, total)
     df = df.reindex(columns=[p for p, _, _ in cols])            # keep describe order, include all-null columns
     for path, _, ft in cols:
         if ft in NUMBER_TYPES:
@@ -324,7 +379,11 @@ def load(c: dict, objects: list, limit: int | None = None) -> tuple[list, list]:
             df.attrs["ie_synonyms"] = syn
             frames.append((name, df, label, "object"))
         except Exception as e:  # noqa: BLE001
-            warns.append(f"'{name}' skipped: {str(e)[:200]}")
+            why = re.sub(r"\s+", " ", _reason(e))
+            log.warning("Salesforce %s could not be read: %s", name, why[-600:])
+            warns.append(f"'{name}' skipped: {why[-200:]}")
+    if objects and not frames:
+        raise ValueError("Signed in to Salesforce, but nothing could be read. " + " ".join(warns)[:350])
     return frames, warns
 
 

@@ -226,3 +226,38 @@ def test_must_sign_in_first_and_old_connections_still_work(monkeypatch):
     with pytest.raises(ValueError, match="Token name"):
         sources.list_objects("tableau", {"auth_mode": "Personal access token", "server_url": "https://x.online.tableau.com"}, [])
     assert "oauth_ref" in store.SECRET_FIELDS
+
+
+@pytest.mark.parametrize("style", ["position", "name", "unknown"])
+def test_salesforce_leaves_out_columns_it_cannot_query(monkeypatch, style):
+    """One refused column must not lose the whole object."""
+    from simple_salesforce.exceptions import SalesforceMalformedRequest
+
+    from tests.fake_salesforce import FakeSF, install
+    install(monkeypatch)
+    real = FakeSF.query_all_iter
+
+    def picky(self, soql):
+        if "Owner.Name" in soql:
+            msg = {"position": f"ERROR at Row:1:Column:{soql.index('Owner.Name') + 1}\nnot allowed", "name": "Didn't understand relationship 'Owner' in field path.",
+                   "unknown": "QUERY_TOO_COMPLICATED"}[style]
+            raise SalesforceMalformedRequest("https://x/" + "q" * 500, 400, "query", [{"errorCode": "INVALID_FIELD", "message": msg}])
+        yield from real(self, soql)
+    monkeypatch.setattr(FakeSF, "query_all_iter", picky)
+    frames, warns = S.load({"username": "u", "password": "p"}, ["Opportunity"])
+    df = frames[0][1]
+    assert not warns and len(df) == 60 and "Owner Name" not in df and {"Amount", "Stage"} <= set(df.columns)
+    assert ("Account Name" in df) == (style != "unknown")
+
+
+def test_salesforce_that_reads_nothing_is_an_error_with_the_reason(monkeypatch):
+    from simple_salesforce.exceptions import SalesforceMalformedRequest
+
+    from tests.fake_salesforce import FakeSF, install
+    install(monkeypatch)
+
+    def no(self, soql):
+        raise SalesforceMalformedRequest("https://x/" + "q" * 500, 400, "query", [{"errorCode": "INVALID_TYPE", "message": "sObject is not supported"}])
+    monkeypatch.setattr(FakeSF, "query_all_iter", no)
+    with pytest.raises(ValueError, match="sObject is not supported"):
+        S.load({"username": "u", "password": "p"}, ["Opportunity"])
