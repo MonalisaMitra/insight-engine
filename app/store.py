@@ -10,6 +10,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import time
 import uuid
 
@@ -22,9 +23,11 @@ os.makedirs(DATA_DIR, exist_ok=True)
 
 
 def _db_url() -> str:
-    url = os.environ.get("DATABASE_URL") or f"sqlite:///{os.path.abspath(os.path.join(DATA_DIR, 'app.db'))}"
-    if url.startswith("postgres://"):  # Render / Heroku style
-        url = "postgresql+psycopg2://" + url[len("postgres://"):]
+    url = (os.environ.get("DATABASE_URL") or "").strip()
+    m = re.search(r"(?:postgres|postgresql)://[^\s'\"]+", url)      # also accepts a pasted  psql 'postgresql://…'
+    if m:                                                          # Neon / Supabase / Render style: name the driver we install
+        return "postgresql+psycopg2://" + m.group(0).split("://", 1)[1]
+    url = url or f"sqlite:///{os.path.abspath(os.path.join(DATA_DIR, 'app.db'))}"
     return url
 
 

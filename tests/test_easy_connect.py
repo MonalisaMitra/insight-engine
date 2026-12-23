@@ -261,3 +261,9 @@ def test_salesforce_that_reads_nothing_is_an_error_with_the_reason(monkeypatch):
     monkeypatch.setattr(FakeSF, "query_all_iter", no)
     with pytest.raises(ValueError, match="sObject is not supported"):
         S.load({"username": "u", "password": "p"}, ["Opportunity"])
+
+
+@pytest.mark.parametrize("given", ["postgresql://u:p@h/db?sslmode=require", "postgres://u:p@h/db?sslmode=require", " psql 'postgresql://u:p@h/db?sslmode=require' "])
+def test_database_address_as_copied_from_neon_or_supabase(monkeypatch, given):
+    monkeypatch.setenv("DATABASE_URL", given)
+    assert store._db_url() == "postgresql+psycopg2://u:p@h/db?sslmode=require"
