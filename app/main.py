@@ -412,6 +412,8 @@ def save_connection(r: ConnectionReq, x_user: str | None = Header(default=None))
         raise HTTPException(400, "Unknown source type")
     if not r.objects:
         raise HTTPException(400, "Select at least one object.")
+    if r.type != "tableau" and any(isinstance(o, dict) and {"datasource_id", "view_id"} & set(o.get("ref") or {}) for o in r.objects):
+        raise HTTPException(400, "These objects belong to Tableau, not this source. Go back and choose the source again.")
     cfg, files = _resolve(WizardReq(type=r.type, config=r.config, upload_id=r.upload_id, copy_from=r.copy_from,
                                     connection_id=r.id or r.connection_id))
     conn = store.save_connection({"id": r.id, "name": r.name.strip() or sources.SOURCE_TYPES[r.type]["label"],

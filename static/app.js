@@ -924,7 +924,8 @@ $("#multiContinue").onclick = () => {
 /* ================================================================ wizard */
 const W = {};
 function resetWizard() {
-  Object.assign(W, { step: 1, type: "salesforce", tab: "apps", config: {}, credMode: "new", copyFrom: null, uploadId: null, files: [],
+  Object.assign(W, { run: (W.run || 0) + 1,       // answers that arrive for an earlier run or another source are ignored
+    step: 1, type: "salesforce", tab: "apps", config: {}, credMode: "new", copyFrom: null, uploadId: null, files: [],
     objects: [], selected: new Set(), rules: { synonyms: [], calculated: [], filters: [], directions: [], notes: "" }, columns: {}, columnsKey: null,
     name: "", editId: null, useForChat: true, nameTouched: false, account: "", reauth: false });
 }
@@ -1196,6 +1197,8 @@ $("#wizBack").onclick = () => {
 };
 $("#wizNext").onclick = async () => {
   const btn = $("#wizNext");
+  const run = W.run, type = W.type;
+  const moved = () => W.run !== run || W.type !== type;
   btn.disabled = true;
   try {
     if (W.step === 1) {
@@ -1203,6 +1206,7 @@ $("#wizNext").onclick = async () => {
       if (W.credMode === "copy" && !W.copyFrom) throw new Error("Choose a saved connection to copy credentials from.");
       setStatus(`<span class="spinner"></span> Testing connection…`);
       const r = await post("/api/wizard/test", { type: W.type, config: W.config, upload_id: W.uploadId, copy_from: W.copyFrom, connection_id: W.editId });
+      if (moved()) return;
       W.objects = r.objects;
       if (!W.objects.length) throw new Error("Connected, but no tables or views were found.");
       const names = new Set(W.objects.map((o) => o.name));
@@ -1221,7 +1225,11 @@ $("#wizNext").onclick = async () => {
       const objs = W.objects.filter((o) => W.selected.has(o.name)).map((o) => ({ name: o.name, kind: o.kind, ...(o.ref ? { ref: o.ref } : {}) }));
       const r = await post("/api/connections", { id: W.editId, name: W.name.trim().replace(/—\s*$/, "").trim() || typeById(W.type).label, type: W.type,
         config: W.config, upload_id: W.uploadId, copy_from: W.copyFrom, connection_id: W.editId, objects: objs, rules: W.rules, use_for_chat: W.useForChat });
-      if (r.status.state === "error") throw new Error("Saved, but loading failed: " + r.status.message);
+      if (moved()) { refreshScope(); renderDock(); return; }
+      if (r.status.state === "error") {
+        W.editId = r.connection.id;                    // trying again updates this one instead of adding a copy
+        throw new Error("Saved, but loading failed: " + r.status.message);
+      }
       toast(`“${esc(r.connection.name)}” is live · ${r.connection.tables.length} table(s) ready${W.useForChat ? " for chat" : ""}.`, 3500);
       refreshScope();
       switchView("connections");
@@ -1229,9 +1237,9 @@ $("#wizNext").onclick = async () => {
     }
     renderWizard();
   } catch (e) {
-    setStatus(esc(e.message), "err");
+    if (!moved()) setStatus(esc(e.message), "err");
   } finally {
-    btn.disabled = false;
+    if (!moved()) btn.disabled = false;
   }
 };
 

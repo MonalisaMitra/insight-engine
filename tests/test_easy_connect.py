@@ -267,3 +267,9 @@ def test_salesforce_that_reads_nothing_is_an_error_with_the_reason(monkeypatch):
 def test_database_address_as_copied_from_neon_or_supabase(monkeypatch, given):
     monkeypatch.setenv("DATABASE_URL", given)
     assert store._db_url() == "postgresql+psycopg2://u:p@h/db?sslmode=require"
+
+
+def test_tableau_objects_cannot_be_saved_as_salesforce(web):
+    r = web.post("/api/connections", json={"type": "salesforce", "name": "Tableau", "config": {"auth_mode": O.SIGN_IN_SALESFORCE},
+                                           "objects": [{"name": "coffee (data source)", "kind": "datasource", "ref": {"datasource_id": "x"}}]})
+    assert r.status_code == 400 and "belong to Tableau" in r.json()["detail"]
